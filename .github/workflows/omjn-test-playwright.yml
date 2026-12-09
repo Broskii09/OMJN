@@ -1,6 +1,7 @@
-﻿name: OMJN TEST Playwright
+name: OMJN TEST Playwright
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - "OMJN/TEST/**"
@@ -10,10 +11,14 @@ on:
       - "OMJN/TEST/**"
       - ".github/workflows/omjn-test-playwright.yml"
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Run TEST Playwright suite
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     defaults:
       run:
@@ -30,14 +35,37 @@ jobs:
           cache: npm
           cache-dependency-path: OMJN/TEST/package-lock.json
 
+      - name: Report runner environment
+        run: |
+          node --version
+          npm --version
+          date -Iseconds
+          git rev-parse HEAD
+
+      - name: Validate application JavaScript syntax
+        run: |
+          for file in shared.js operator.js viewer.js soundboard.js; do
+            node --check "$file"
+          done
+
       - name: Install TEST dependencies
-        run: npm ci
+        run: npm ci --no-audit --no-fund
+
+      - name: List installed Playwright version and discovered tests
+        run: |
+          npx --no-install playwright --version
+          npm run test:smoke:all -- --list
 
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 
       - name: Run full TEST Playwright suite
-        run: npm run test:smoke:all -- --reporter=list,html
+        env:
+          PLAYWRIGHT_HTML_OPEN: never
+        run: |
+          mkdir -p test-results
+          set -o pipefail
+          npm run test:smoke:all -- --reporter=list,html 2>&1 | tee test-results/ci-output.log
 
       - name: Upload Playwright HTML report on failure
         if: failure()
@@ -46,7 +74,7 @@ jobs:
           name: omjn-test-playwright-report
           path: OMJN/TEST/playwright-report/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 30
 
       - name: Upload Playwright test results on failure
         if: failure()
@@ -55,4 +83,4 @@ jobs:
           name: omjn-test-results
           path: OMJN/TEST/test-results/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 30
