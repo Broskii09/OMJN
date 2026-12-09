@@ -8,6 +8,20 @@ const {
   watchPageErrors,
 } = require("./omjn-test-helpers");
 
+// Queue rendering can replace a row between locator resolution and scrolling.
+// Re-resolve only on the observed transient detachment; all other errors and
+// the existing layout assertions remain failures.
+async function scrollStable(locator){
+  for(let attempt=0;attempt<3;attempt++){
+    try{
+      await locator.scrollIntoViewIfNeeded({timeout:2000});
+      return;
+    }catch(error){
+      if(attempt===2 || !/Element is not attached to the DOM/i.test(String(error?.message))) throw error;
+    }
+  }
+}
+
 async function expectNoPageHorizontalOverflow(page){
   const metrics = await page.evaluate(() => ({
     innerWidth: window.innerWidth,
@@ -83,9 +97,9 @@ test.describe("OMJN TEST smoke", () => {
       const performerRow = page.locator(".queueItem").filter({ hasText: "Viewport Queue Test" }).first();
       const blankRow = page.locator(".paperSlotEmpty").first();
 
-      await performerRow.scrollIntoViewIfNeeded();
+      await scrollStable(performerRow);
       await expect(performerRow).toBeVisible();
-      await blankRow.scrollIntoViewIfNeeded();
+      await scrollStable(blankRow);
       await expect(blankRow).toBeVisible();
       await expectNoPageHorizontalOverflow(page);
       await expectActionButtonsFit(performerRow);
@@ -94,7 +108,7 @@ test.describe("OMJN TEST smoke", () => {
       await expect(blankRow.locator(".dragHandle")).toBeVisible();
       await expect(performerRow.locator(".qMoveColumn")).toBeVisible();
       await expect(blankRow.locator(".qMoveColumn")).toBeVisible();
-      await page.locator("#btnStart").scrollIntoViewIfNeeded();
+      await scrollStable(page.locator("#btnStart"));
       await expect(page.locator("#btnStart")).toBeVisible();
     }
     expect(pageErrors).toEqual([]);
