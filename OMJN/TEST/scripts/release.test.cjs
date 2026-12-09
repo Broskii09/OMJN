@@ -144,3 +144,15 @@ test("hosted verifier checks every byte, rejects wrong path and detects stale re
   await assert.rejects(verifyHosted(f.bundle,base,f.ref,f.result.manifestSha256,async()=>new Response("stale")),/Hosted hash mismatch/);
   await assert.rejects(verifyHosted(f.bundle,base,f.ref,f.result.manifestSha256,async()=>new Response("missing",{status:404})),/Hosted HTTP 404/);
 });
+
+test("stage blocks an active media manifest outside the approved candidate without writing",t=>{
+  const f=fixture(t);
+  f.put("OMJN/TEST/soundboard_manifest.json",JSON.stringify({categories:[]}));
+  git(f.repo,"add",".");
+  git(f.repo,"commit","-m","Destination-specific soundboard manifest");
+  git(f.repo,"checkout","-b","omjn-release-test-fixture");
+  const target=git(f.repo,"rev-parse","HEAD");
+  assert.throws(()=>stage(f.bundle,f.repo,"test",target,f.ref,f.result.manifestSha256),/Unlisted active manifest/);
+  assert.equal(git(f.repo,"status","--porcelain"),"");
+  assert.equal(fs.readFileSync(path.join(f.repo,"OMJN/TEST/site-version.json"),"utf8"),"stale marker");
+});
