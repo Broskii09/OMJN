@@ -152,6 +152,7 @@ function verify(dir) {
   assert(manifest.schema === 1 && shaPattern.test(manifest.sourceCommit) && Number.isFinite(Date.parse(manifest.updatedAt)), "Invalid manifest");
   if (manifest.environment === "prod") assert(hashPattern.test(manifest.promotedFrom || ""), "Production requires TEST provenance");
   else assert(!manifest.promotedFrom, "TEST bundle cannot be promoted metadata");
+  const verifiedFiles = new Map(payload);
   payload.delete("release-manifest.json");
   assert(JSON.stringify(manifest.files) === JSON.stringify(orderedEntries(payload)), "Manifest file set/hash mismatch");
   const versionBytes = payload.get("site-version.json");
@@ -161,7 +162,7 @@ function verify(dir) {
   assert(manifest.runtimeSha256 === fingerprint, "Runtime fingerprint mismatch");
   assert(manifest.version === manifest.sourceCommit + "-" + fingerprint.slice(0,16) + "-" + manifest.environment, "Version identity mismatch");
   assert(versionBytes.equals(json({ version: manifest.version, updatedAt: manifest.updatedAt, environment: manifest.environment })), "Version marker mismatch");
-  return { manifest, manifestSha256: digest(manifestBytes), runtime: payload };
+  return { manifest, manifestSha256: digest(manifestBytes), runtime: payload, verifiedFiles };
 }
 function approve(verified, source, hash) {
   assert(shaPattern.test(source || "") && verified.manifest.sourceCommit === source, "Approved source commit mismatch");
@@ -201,8 +202,7 @@ function stage(bundle, repo, env, expectedHead, source, hash) {
   assert(branch.startsWith("omjn-release-" + env + "-"), "Use a dedicated omjn-release-" + env + "-* branch");
   assert(shaPattern.test(expectedHead || "") && git(root, "rev-parse", "HEAD").toString().trim() === expectedHead, "Target HEAD mismatch");
   assert(!git(root, "status", "--porcelain", "--untracked-files=all").toString().trim(), "Target working tree/index must be clean");
-  const files = readTree(bundle);
-  const targets = [...files].map(([name, data]) => ({ name: scope(env) + "/" + name, data }));
+  const targets = [...verified.verifiedFiles].map(([name, data]) => ({ name: scope(env) + "/" + name, data }));
   const prefix = scope(env) + "/";
   for (const { name } of targets) {
     assert(name.startsWith(prefix) && !(env === "prod" && name.startsWith("OMJN/TEST/")), "Out-of-scope release path");
@@ -217,7 +217,7 @@ function stage(bundle, repo, env, expectedHead, source, hash) {
         continue;
       }
       const info = fs.lstatSync(current);
-      assert(!info.isSymbolicLink() && (index === parts.length - 1 ? info.isFile() : info.isDirectory()), "Unsafe target: " + current);
+      assert(!info.isSymbolicLink() && (index === parts.length - 1 ? info.isFile() && info.nlink === 1 : info.isDirectory()), "Unsafe target: " + current);
     }
   }
   // Write exact allowlisted files only; never delete existing assets or documentation.
