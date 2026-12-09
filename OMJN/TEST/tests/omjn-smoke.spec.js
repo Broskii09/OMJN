@@ -181,3 +181,72 @@ test.describe("OMJN TEST smoke", () => {
     expect(pageErrors).toEqual([]);
   });
 });
+
+test.describe("OMJN TEST stabilization regressions", () => {
+  test("paused show survives Operator and Viewer reload without changing current slot", async ({ page, context }) => {
+    const pageErrors = [];
+    watchPageErrors(page, pageErrors);
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page, "Reload Recovery Test");
+    const viewer = await openViewerPage(context, pageErrors);
+    await startNextPerformer(page);
+    await page.locator("#btnPauseResume").click();
+    await expect(page.locator("#statusBanner")).toContainText("Phase: PAUSED");
+    const before = await page.evaluate(() => {
+      const state = OMJN.loadState();
+      return { id: state.currentSlotId, elapsed: state.timer.elapsedMs, running: state.timer.running };
+    });
+    expect(before.id).toBeTruthy();
+    expect(before.running).toBe(false);
+    await page.reload();
+    await viewer.reload();
+    await expect(page.locator("#statusBanner")).toContainText("Phase: PAUSED");
+    await expect(viewer.locator("#nowName")).toContainText("Reload Recovery Test");
+    const after = await page.evaluate(() => {
+      const state = OMJN.loadState();
+      return { id: state.currentSlotId, elapsed: state.timer.elapsedMs, running: state.timer.running };
+    });
+    expect(after).toEqual(before);
+    expect(pageErrors).toEqual([]);
+  });
+
+  test("TEST state publishing preserves production storage and uses scoped sponsor status", async ({ page, context }) => {
+    await page.goto("operator.html");
+    const sentinel = '{"phase":"SPLASH","marker":"production-sentinel"}';
+    await page.evaluate(value => localStorage.setItem("omjn.prod.showState.v1", value), sentinel);
+    await addPerformerFromFirstOpenSlot(page, "Isolation Test");
+    const viewer = await openViewerPage(context, []);
+    await expect.poll(() => viewer.evaluate(() =>
+      localStorage.getItem(OMJN.scopedKey("sponsorBug.viewerStatus.v1"))
+    )).not.toBeNull();
+    const result = await page.evaluate(() => ({
+      scope: OMJN.appScope,
+      production: localStorage.getItem("omjn.prod.showState.v1"),
+      test: JSON.parse(localStorage.getItem("omjn.test.showState.v1")),
+      sponsorKey: OMJN.scopedKey("sponsorBug.viewerStatus.v1")
+    }));
+    expect(result.scope).toBe("test");
+    expect(result.production).toBe(sentinel);
+    expect(result.test.queue.some(slot => slot.displayName === "Isolation Test")).toBe(true);
+    expect(result.sponsorKey).toBe("omjn.test.sponsorBug.viewerStatus.v1");
+  });
+
+  test("state and command synchronization fall back to storage when BroadcastChannel is unavailable", async ({ page, context }) => {
+    await context.addInitScript(() => {
+      Object.defineProperty(window, "BroadcastChannel", { configurable: true, value: undefined });
+      delete window.BroadcastChannel;
+    });
+    await page.goto("operator.html");
+    const pageErrors = [];
+    watchPageErrors(page, pageErrors);
+    const viewer = await openViewerPage(context, pageErrors);
+    expect(await page.evaluate(() => "BroadcastChannel" in window)).toBe(false);
+    await addPerformerFromFirstOpenSlot(page, "Fallback Sync Test");
+    await expect(viewer.locator("#sNext")).toContainText("Fallback Sync Test");
+    await startNextPerformer(page);
+    await expect(viewer.locator("#nowName")).toContainText("Fallback Sync Test");
+    await viewer.evaluate(() => OMJN.sendCommand("OPERATOR_PAUSE"));
+    await expect(page.locator("#statusBanner")).toContainText("Phase: PAUSED");
+    expect(pageErrors).toEqual([]);
+  });
+});
