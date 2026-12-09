@@ -70,3 +70,21 @@ Revert only the review-branch CI/test/documentation commits. No production rollb
 - Record exact verified commit and CI run.
 - Confirm branch diff excludes production and unrelated websites.
 - Obtain separate approval for merging or hosted release.
+
+## Verified CI closeout (2026-12-08 Central / 2026-12-09 UTC)
+
+Fresh GitHub Actions job logs establish the following:
+
+| Run | Commit | Results |
+| --- | --- | --- |
+| [48228893546](https://github.com/Broskii09/Broskii09.github.io/actions/runs/48228893546) | d8b3cc5 | Browser installation failed; tests not executed |
+| [48228981515](https://github.com/Broskii09/Broskii09.github.io/actions/runs/48228981515) | b0ef96b | 42 passed, 3 failed |
+| [48229034526](https://github.com/Broskii09/Broskii09.github.io/actions/runs/48229034526) | bbdc193 | 45 passed, 3 failed |
+| [48229111438](https://github.com/Broskii09/Broskii09.github.io/actions/runs/48229111438) | 328caf03bdbbb26ad513d7a49ccbfbfdfabbb235 | 48 passed, 0 failed, 0 skipped (2.5m) |
+| [48229213356](https://github.com/Broskii09/Broskii09.github.io/actions/runs/48229213356) | 2666e78bd7335e72fd99e933b68b3f1731c4fa33 | 48 passed, 0 failed, 0 skipped (2.4m) |
+
+Both failing browser suites failed the same three Last Call cases in queue-state: manual reminder/snooze/dismiss, custom closing time, and END/extend/reschedule. All other cases passed. After setting America/Chicago in the Playwright configuration, both successive full runs passed all 48 tests without reported retries or skipped cases. All three newly added stabilization cases passed. The original 45 cases remain unchanged. Runtime application source is unchanged. This supports the timezone-fixture diagnosis, not a claim that every production runtime scenario is verified.
+
+The most recent verified runtime/test baseline is commit 2666e78bd7335e72fd99e933b68b3f1731c4fa33. The closeout documentation commit does not change executable source. Any subsequent run must be checked separately. Main remains 6fbab527ad3e341e17ec411620460b08b9eeb88c; branch comparison confirms changes are confined to the OMJN workflow and three TEST tooling/documentation files. No deployment or merge authorized or performed.
+
+**Phase 1 automated baseline gate: PASS.** Remaining manual/hosted verification and release approval are separate gates. Actual audio hardware, multi-hour endurance, real hosted production/TEST isolation, full visual/accessibility coverage and the documented architectural risks remain unverified or unresolved. Phase 2 may be planned on the review branch; no promotion without explicit approval.
