@@ -44,7 +44,7 @@ Use a clean disposable checkout/worktree at the explicitly reviewed current main
 
     node scripts/release.cjs stage --bundle <approved-test-bundle> --repo <target-checkout> --environment test --expected-head <target-base-sha> --approve-source <tested-source-sha> --approve-manifest <approved-test-manifest-sha256>
 
-The stage operation requires the named release branch, clean index/worktree, exact expected HEAD and matching approved bundle. It rejects linked destinations, writes only verified allowlisted bytes and stages exact target paths; no deletions. Inspect git diff --cached --name-status and git diff --cached before deciding to commit. A failed stage may leave partial working-tree changes: stop and inspect/discard the disposable checkout, do not push. No automatic commit or push is implemented.
+The stage operation requires the named release branch, clean index/worktree, exact expected HEAD and matching approved bundle. It rejects linked destinations and unlisted active media manifests, writes only verified allowlisted bytes and stages exact target paths; no deletions. If a destination has a media manifest absent from the candidate, staging fails before writing. Review that configuration explicitly rather than silently merging or deleting it. Inspect git diff --cached --name-status and git diff --cached before deciding to commit. A failed stage may leave partial working-tree changes: stop and inspect/discard the disposable checkout, do not push. No automatic commit or push is implemented.
 
 After explicit publishing approval and successful Pages deployment:
 
