@@ -9,7 +9,10 @@ module.exports = {
   use: {
     baseURL,
     browserName: "chromium",
-    trace: "on-first-retry",
+    // Last Call fixtures use Central Time, including April daylight saving time.
+    timezoneId: "America/Chicago",
+    trace: "retain-on-failure",
+    screenshot: "only-on-failure",
   },
   webServer: {
     command: `node scripts/static-server.cjs --port ${port}`,
