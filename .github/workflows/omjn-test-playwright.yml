@@ -52,6 +52,9 @@ jobs:
       - name: Install TEST dependencies
         run: npm ci --no-audit --no-fund
 
+      - name: Validate scoped release tooling
+        run: node --test scripts/release.test.cjs
+
       - name: List installed Playwright version and discovered tests
         run: |
           npx --no-install playwright --version
@@ -67,6 +70,24 @@ jobs:
           mkdir -p test-results
           set -o pipefail
           npm run test:smoke:all -- --reporter=list,html 2>&1 | tee test-results/ci-output.log
+
+      # No candidate is produced unless the exact checkout passes all preceding gates.
+      # This workflow has no permission to publish or change repository contents.
+      - name: Build and verify TEST release candidate
+        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/heads/omjn-')
+        run: |
+          node scripts/release.cjs build --repo "$GITHUB_WORKSPACE" --ref "$GITHUB_SHA" --out "$RUNNER_TEMP/omjn-release-$GITHUB_SHA"
+          node scripts/release.cjs verify --bundle "$RUNNER_TEMP/omjn-release-$GITHUB_SHA"
+          node scripts/release-smoke.cjs "$RUNNER_TEMP/omjn-release-$GITHUB_SHA"
+
+      - name: Upload verified TEST release candidate
+        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/heads/omjn-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: omjn-test-release-${{ github.sha }}
+          path: ${{ runner.temp }}/omjn-release-${{ github.sha }}/
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload Playwright HTML report on failure
         if: failure()
