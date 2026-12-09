@@ -204,6 +204,16 @@ function stage(bundle, repo, env, expectedHead, source, hash) {
   assert(!git(root, "status", "--porcelain", "--untracked-files=all").toString().trim(), "Target working tree/index must be clean");
   const targets = [...verified.verifiedFiles].map(([name, data]) => ({ name: scope(env) + "/" + name, data }));
   const prefix = scope(env) + "/";
+  // An older active manifest outside the candidate can alter playback despite
+  // every candidate byte matching. Block instead of silently deleting it.
+  for (const name of ["soundboard_manifest.json","ads_manifest.example.json","assets/ads/ads_manifest.json","assets/ads/ads_manifest.example.json"]) {
+    if (verified.verifiedFiles.has(name)) continue;
+    const existing = path.join(root, ...prefix.split("/").filter(Boolean), ...name.split("/"));
+    try {
+      fs.lstatSync(existing);
+      throw new Error("Unlisted active manifest in target; review before staging: " + name);
+    } catch (error) { if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error; }
+  }
   for (const { name } of targets) {
     assert(name.startsWith(prefix) && !(env === "prod" && name.startsWith("OMJN/TEST/")), "Out-of-scope release path");
     let current = root;
