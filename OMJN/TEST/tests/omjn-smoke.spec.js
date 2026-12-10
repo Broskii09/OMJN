@@ -1028,6 +1028,30 @@ test.describe("OMJN Phase 3B transaction UI closeout",()=>{
     await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
   });
 
+  test("failed crowd-preset save retains dirty draft until successful retry",async({page})=>{
+    await baseline(page);
+    await page.locator("#btnSettings").click();
+    await page.locator('.settingsTabBtn[data-tab="crowd"]').click();
+    await page.locator("#btnSettingsOpenCrowdEditor").click();
+    await expect(page.locator("#crowdEditorModal")).toBeVisible();
+    await page.locator("#crowdTitle").fill("Retry Crowd Draft");
+    const before=await persisted(page);
+    await fail(page);
+    await page.locator("#btnCrowdSave").click();
+    await expect(page.locator("#crowdTitle")).toHaveValue("Retry Crowd Draft");
+    expect(await persisted(page)).toEqual(before);
+    let message="";
+    page.once("dialog",async d=>{message=d.message();await d.dismiss();});
+    await page.locator("#btnCrowdEditorClose").click();
+    expect(message).toContain("Discard unsaved crowd prompt edits?");
+    await expect(page.locator("#crowdEditorModal")).toBeVisible();
+    await restore(page);
+    await page.locator("#btnCrowdSave").click();
+    await expect.poll(()=>page.evaluate(()=>{const c=OMJN.loadState().viewerPrefs.crowdPrompts;return c.presets.find(p=>p.id===c.activePresetId)?.title;})).toBe("Retry Crowd Draft");
+    await page.locator("#btnCrowdEditorClose").click();
+    await expect(page.locator("#crowdEditorModal")).toBeHidden();
+  });
+
   test("failed legacy quick-add retains all form values and successful retry commits once",async({page})=>{
     await baseline(page);
     // The legacy form is deliberately hidden in the current UI. Exercise its
