@@ -264,3 +264,148 @@ test.describe("OMJN TEST stabilization regressions", () => {
     expect(pageErrors).toEqual([]);
   });
 });
+
+test.describe("OMJN Phase 3A state reliability", () => {
+  const keys = {
+    primary: "omjn.test.showState.v1",
+    backup: "omjn.test.showState.lastGood.v1",
+    invalid: "omjn.test.showState.invalid.v1",
+    history: "omjn.test.operator.history.v1"
+  };
+  async function persisted(page){
+    return page.evaluate(k => Object.fromEntries(Object.entries(k).map(([name,key])=>[name,localStorage.getItem(key)])),keys);
+  }
+  async function importSnapshot(page, snapshot){
+    await page.locator("#importFile").setInputFiles({
+      name:"omjn-import.json", mimeType:"application/json",
+      buffer:Buffer.from(JSON.stringify(snapshot))
+    });
+  }
+
+  test("corrupt primary recovers paused show from scoped backup and preserves original bytes",async ({page,context})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Recovery Mirror Test");
+    await startNextPerformer(page);
+    await page.locator("#btnPauseResume").click();
+    await expect(page.locator("#statusBanner")).toContainText("Phase: PAUSED");
+    const before=await persisted(page);
+    expect(before.backup).toBe(before.primary);
+    const snapshot=JSON.parse(before.primary);
+    const corrupt='{"phase":"PAUSED","queue":';
+    await page.evaluate(({key,corrupt})=>{
+      localStorage.setItem("omjn.prod.showState.lastGood.v1","production-mirror-sentinel");
+      localStorage.setItem(key,corrupt);
+    },{key:keys.primary,corrupt});
+    await page.reload();
+    await expect(page.locator("#statusBanner")).toContainText("Recovered saved backup");
+    await expect(page.locator("#statusBanner")).toContainText("Phase: PAUSED");
+    const viewer=await openViewerPage(context,[]);
+    await expect(viewer.locator("#nowName")).toContainText("Recovery Mirror Test");
+    const recovered=await page.evaluate(()=>OMJN.loadState());
+    expect(recovered.currentSlotId).toBe(snapshot.currentSlotId);
+    expect(recovered.timer.elapsedMs).toBe(snapshot.timer.elapsedMs);
+    expect(recovered.timer.running).toBe(false);
+    const after=await persisted(page);
+    expect(after.invalid).toBe(corrupt);
+    expect(await page.evaluate(()=>localStorage.getItem("omjn.prod.showState.lastGood.v1"))).toBe("production-mirror-sentinel");
+  });
+
+  test("invalid import preserves live state, persisted snapshot and undo history",async ({page})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Keep Existing Show");
+    const before=await persisted(page);
+    expect(before.history).not.toBeNull();
+    let error="";
+    page.once("dialog",async dialog=>{error=dialog.message();await dialog.accept();});
+    await importSnapshot(page,{version:1,queue:"not an array"});
+    await expect.poll(()=>error).toContain("Import failed:");
+    await expect(page.locator(".queueItem").filter({hasText:"Keep Existing Show"})).toBeVisible();
+    expect(await persisted(page)).toEqual(before);
+    const validation=await page.evaluate(()=>{
+      const samples=[
+        [],
+        {version:999,queue:[]},
+        {queue:[{id:"x"},{id:"x"}]},
+        {phase:"LIVE",queue:[],currentSlotId:"missing"},
+        {queue:[],timer:{elapsedMs:-1}}
+      ];
+      return samples.map(sample=>{try{OMJN.prepareImportedState(sample);return false;}catch(_){return true;}});
+    });
+    expect(validation).toEqual([true,true,true,true,true]);
+  });
+
+  test("valid export-compatible import writes once and resets history only after saving",async ({page})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Old Import Name");
+    const before=await persisted(page);
+    const candidate=JSON.parse(before.primary);
+    candidate.queue.find(slot=>slot.displayName==="Old Import Name").displayName="Imported Show Name";
+    await page.evaluate(key=>{
+      const original=Storage.prototype.setItem;
+      window.__omjnPrimaryWrites=0;
+      Storage.prototype.setItem=function(k,v){
+        if(k===key)window.__omjnPrimaryWrites++;
+        return original.call(this,k,v);
+      };
+    },keys.primary);
+    await importSnapshot(page,candidate);
+    await expect(page.locator(".queueItem").filter({hasText:"Imported Show Name"})).toBeVisible();
+    const after=await persisted(page);
+    expect(JSON.parse(after.primary).queue.some(s=>s.displayName==="Imported Show Name")).toBe(true);
+    expect(after.backup).toBe(after.primary);
+    expect(JSON.parse(after.history)).toEqual({undo:[],redo:[]});
+    expect(await page.evaluate(()=>window.__omjnPrimaryWrites)).toBe(1);
+    await expect(page.locator("#btnUndo")).toBeDisabled();
+  });
+
+  test("failed import persistence retains original state and history and displays save failure",async ({page})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Keep On Save Failure");
+    const before=await persisted(page);
+    const candidate=JSON.parse(before.primary);
+    candidate.queue.find(slot=>slot.displayName==="Keep On Save Failure").displayName="Must Not Replace";
+    await page.evaluate(key=>{
+      const original=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){
+        if(k===key)throw new DOMException("Simulated quota error","QuotaExceededError");
+        return original.call(this,k,v);
+      };
+    },keys.primary);
+    let error="";
+    page.once("dialog",async dialog=>{error=dialog.message();await dialog.accept();});
+    await importSnapshot(page,candidate);
+    await expect.poll(()=>error).toContain("Existing show retained");
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    await expect(page.locator(".queueItem").filter({hasText:"Keep On Save Failure"})).toBeVisible();
+    expect(await persisted(page)).toEqual(before);
+    expect(await page.evaluate(()=>OMJN.getPersistenceStatus().save)).toBe("failed");
+  });
+
+  test("duplicate command ID arriving through both transports adjusts the live timer once",async ({page,context})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Command Replay Test");
+    await startNextPerformer(page);
+    const viewer=await openViewerPage(context,[]);
+    const before=await page.evaluate(()=>OMJN.loadState().timer.baseDurationMs);
+    expect(before).toBeGreaterThan(0);
+    await viewer.evaluate(()=>{
+      const message={type:"CMD",cmd:"OPERATOR_ADD_SECONDS",payload:{deltaSec:30},id:"phase3-dedup-test",at:Date.now()};
+      const bc=new BroadcastChannel("omjn_test_channel_v1");
+      bc.postMessage(message);
+      localStorage.setItem(OMJN.scopedKey("command.v1"),JSON.stringify(message));
+      bc.close();
+    });
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().timer.baseDurationMs)).toBe(before+30000);
+    // A later distinct command must still be delivered, and the duplicate must
+    // remain suppressed even when delivered again after this new command.
+    await viewer.evaluate(()=>{
+      const bc=new BroadcastChannel("omjn_test_channel_v1");
+      bc.postMessage({type:"CMD",cmd:"OPERATOR_ADD_SECONDS",payload:{deltaSec:30},id:"phase3-distinct-test",at:Date.now()});
+      bc.postMessage({type:"CMD",cmd:"OPERATOR_ADD_SECONDS",payload:{deltaSec:30},id:"phase3-dedup-test",at:Date.now()});
+      bc.close();
+    });
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().timer.baseDurationMs)).toBe(before+60000);
+    await page.waitForTimeout(250);
+    expect(await page.evaluate(()=>OMJN.loadState().timer.baseDurationMs)).toBe(before+60000);
+  });
+});
