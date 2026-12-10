@@ -472,12 +472,19 @@ setBgColor: document.getElementById("setBgColor"),
 
   let historyStatus = "idle";
   let unpairedHistoryRaw = null;
+  let historyReadFailed = false;
+  function historyMarker(raw){
+    let h = 2166136261;
+    for(let i=0;i<raw.length;i++) h = Math.imul(h ^ raw.charCodeAt(i),16777619);
+    return JSON.stringify({state:OMJN.getCommittedStateIdentity(),history:raw.length + ":" + (h>>>0).toString(16)});
+  }
 
   function loadHistory(){
     undoStack = [];
     redoStack = [];
     historyStatus = "idle";
     unpairedHistoryRaw = null;
+    historyReadFailed = false;
     let raw = null;
     try{
       raw = localStorage.getItem(HISTORY_KEY);
@@ -486,7 +493,7 @@ setBgColor: document.getElementById("setBgColor"),
       const marker = localStorage.getItem(HISTORY_COMMIT_KEY);
       // Only unversioned legacy primary/history pairs may lack a marker.
       const legacy = identity && OMJN.getCommittedRevision() === 0 && marker === null && OMJN.getPersistenceStatus().load === "ok";
-      if(!identity || (!legacy && marker !== identity) || OMJN.getPersistenceStatus().load === "invalid"){
+      if(!identity || (!legacy && marker !== historyMarker(raw)) || OMJN.getPersistenceStatus().load === "invalid"){
         throw new Error("History does not match the committed show.");
       }
       const obj = JSON.parse(raw);
@@ -499,6 +506,7 @@ setBgColor: document.getElementById("setBgColor"),
       historyStatus = "ok";
     }catch(error){
       unpairedHistoryRaw = raw;
+      historyReadFailed = raw === null;
       historyStatus = "unpaired";
       console.warn("Saved undo/redo history not loaded:", error);
     }
@@ -506,6 +514,7 @@ setBgColor: document.getElementById("setBgColor"),
   function saveHistory(){
     if(!OMJN.hasOperatorOwnership()) return;
     try{
+      if(historyReadFailed){ unpairedHistoryRaw = localStorage.getItem(HISTORY_KEY); historyReadFailed = false; }
       if(unpairedHistoryRaw !== null){
         const existing = localStorage.getItem(HISTORY_UNPAIRED_KEY);
         if(existing !== null && existing !== unpairedHistoryRaw){
@@ -519,8 +528,9 @@ setBgColor: document.getElementById("setBgColor"),
       }
       // Write history before the identity marker. A crash or quota error
       // between writes cannot cause an older pair to be accepted on reload.
-      localStorage.setItem(HISTORY_KEY, JSON.stringify({ undo: undoStack.slice(-HISTORY_LIMIT), redo: redoStack.slice(-HISTORY_LIMIT) }));
-      localStorage.setItem(HISTORY_COMMIT_KEY, OMJN.getCommittedStateIdentity());
+      const raw = JSON.stringify({ undo: undoStack.slice(-HISTORY_LIMIT), redo: redoStack.slice(-HISTORY_LIMIT) });
+      localStorage.setItem(HISTORY_KEY, raw);
+      localStorage.setItem(HISTORY_COMMIT_KEY, historyMarker(raw));
       historyStatus = "ok";
     }catch(error){
       historyStatus = "failed";
@@ -1350,7 +1360,9 @@ setBgColor: document.getElementById("setBgColor"),
   function queueOutsideEditSave(slotId){
     if(!slotId || pendingOutsideEditSaveId === slotId) return;
     pendingOutsideEditSaveId = slotId;
+    const session = OMJN.getOperatorSession();
     setTimeout(() => {
+      if(!OMJN.isOperatorSession(session)) return;
       const targetId = pendingOutsideEditSaveId;
       pendingOutsideEditSaveId = null;
       if(!targetId || editingId !== targetId || !editDraft) return;
@@ -5689,7 +5701,7 @@ function getDragAfterElement(container, y){
     );
     if(!ok) return;
 
-    updateState((s, afterCommit) => {
+    const saved = updateState((s, afterCommit) => {
       const idx = s.queue.findIndex(x=>x.id===slotId);
       if(idx < 0) return;
       const target = s.queue[idx];
@@ -5741,6 +5753,7 @@ function getDragAfterElement(container, y){
       if(s.operatorPrefs?.armedNextSlotId === slotId) s.operatorPrefs.armedNextSlotId = null;
     });
 
+    if(!saved) return;
     if(selectedId === slotId) selectedId = null;
     if(editingId === slotId) closeInlineEdit();
     closeSpecialInsertMenu({ rerender:false });
@@ -6036,6 +6049,18 @@ function renderKPIs(nowMs = Date.now()){
     }
   }
 
+  let operationNotice = null;
+  let operationNoticeTimer = null;
+  function toast(message, {tone="good"} = {}){
+    operationNotice = {message:String(message),tone};
+    clearTimeout(operationNoticeTimer);
+    renderStatusBanner();
+    const notice = operationNotice;
+    operationNoticeTimer = setTimeout(() => {
+      if(operationNotice === notice){ operationNotice = null; renderStatusBanner(); }
+    }, 7000);
+  }
+
   function renderStatusBanner(){
     if(!els.statusBanner) return;
 
@@ -6083,6 +6108,7 @@ function renderKPIs(nowMs = Date.now()){
     if(persistence.load === "replaced") els.statusBanner.appendChild(mk("Invalid saved state replaced — original preserved", "warn"));
     if(persistence.backup === "failed" || persistence.backup === "skipped") els.statusBanner.appendChild(mk("Recovery backup not updated", "warn"));
     els.statusBanner.appendChild(mk(`Queue: ${activeCount} active • ${doneCount} completed`));
+    if(operationNotice) els.statusBanner.appendChild(mk(operationNotice.message, operationNotice.tone));
   }
 
   
@@ -6799,7 +6825,7 @@ function render(options = {}){
     const lineup = OMJN.buildHouseBandLineupFromSelections(state, selections);
 
     if(hbBuildCtx && hbBuildCtx.mode === "edit" && hbBuildCtx.slotId){
-      updateState(s => {
+      const saved = updateState(s => {
         const slot = (s.queue || []).find(x => x && x.id === hbBuildCtx.slotId);
         if(!slot) return;
         slot.slotTypeId = "houseband";
@@ -6807,12 +6833,13 @@ function render(options = {}){
         slot.hbSelections = selections;
         slot.hbLineup = lineup;
       });
+      if(!saved) return;
       closeHbBuildModal();
       render();
       return;
     }
 
-    updateState(s => {
+    const saved = updateState(s => {
       const slot = {
         id: OMJN.uid("slot"),
         createdAt: Date.now(),
@@ -6835,6 +6862,7 @@ function render(options = {}){
       else insertQueuedSlotSmart(s, slot);
     });
 
+    if(!saved) return;
     closeHbBuildModal();
     render();
   }
@@ -7717,7 +7745,7 @@ function updateAdPreview(){
       : (afterPaperSlotNumber ? { afterPaperSlotNumber } : null);
 
     let armedNext = false;
-    updateState(s => {
+    const saved = updateState(s => {
       const slot = {
         id: OMJN.uid("slot"),
         createdAt: Date.now(),
@@ -7750,7 +7778,7 @@ function updateAdPreview(){
       else insertIntermissionSlotSmart(s, slot);
     });
 
-    return { armedNext };
+    return { saved, armedNext:saved && armedNext };
   }
 
   function commitIntermissionModal({ goLive=false } = {}){
@@ -7775,6 +7803,7 @@ function updateAdPreview(){
       afterPaperSlotNumber: imInsertAfterPaperSlot,
       insertContext: imInsertContext
     });
+    if(!result?.saved) return;
     closeIntermissionModal();
     render();
     if(result?.armedNext){
@@ -8625,6 +8654,9 @@ els.showTitle.addEventListener("input", () => {
       closeIntermissionModal();
       closeHbBuildModal();
       closeSettingsModal();
+      closeCrowdEditor(true);
+      closeTimerUpModal();
+      operationNotice = null;
       hideQueueUndoNotice();
       selectedId = null;
       state = OMJN.loadState({freshOwner:true});
