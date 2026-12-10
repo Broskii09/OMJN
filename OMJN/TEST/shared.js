@@ -513,27 +513,43 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
     };
   }
 
-  function loadState(){
-  try{
-    const raw = localStorage.getItem(STORAGE_KEY);
-    const d = defaultState();
+  // Keep the v1 primary key and existing field migrations compatible with saved shows.
+  const STATE_BACKUP_KEY = scopedKey("showState.lastGood.v1");
+  const STATE_INVALID_KEY = scopedKey("showState.invalid.v1");
+  const STATE_BACKUP_MAX_CHARS = 256 * 1024;
+  const persistence = { load:"initial", save:"idle", backup:"idle", invalidPreserved:false };
+  let invalidPrimaryRaw = null;
 
-    // One-time migration: PROD picks up legacy unscoped key, then deletes it.
-    let effectiveRaw = raw;
-    if(!effectiveRaw && APP_SCOPE === "prod"){
-      const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
-      if(legacy){
-        effectiveRaw = legacy;
-        try{
-          localStorage.setItem(STORAGE_KEY, legacy);
-          localStorage.removeItem(LEGACY_STORAGE_KEY);
-        }catch(_){}
-      }
+  function getPersistenceStatus(){
+    return { ...persistence };
+  }
+
+  function isRecord(value){
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function assertSnapshotShape(s, requireQueue=false){
+    if(!isRecord(s)) throw new Error("Show state must be a JSON object.");
+    if((requireQueue || s.queue !== undefined) && !Array.isArray(s.queue)){
+      throw new Error("Show state queue must be an array.");
     }
+    if(Array.isArray(s.queue) && s.queue.some(slot => !isRecord(slot))){
+      throw new Error("Show state contains an invalid queue entry.");
+    }
+    if(s.phase != null && !["SPLASH","LIVE","PAUSED"].includes(s.phase)){
+      throw new Error("Invalid show phase.");
+    }
+    for(const key of ["operatorPrefs","viewerPrefs","timer","settings","assetsIndex","transitionForecast","splash"]){
+      if(s[key] != null && !isRecord(s[key])) throw new Error("Invalid show state field: " + key);
+    }
+    if(s.slotTypes != null && (!Array.isArray(s.slotTypes) || s.slotTypes.some(type => !isRecord(type)))){
+      throw new Error("Invalid show slot types.");
+    }
+  }
 
-    if(!effectiveRaw) return d;
-
-    const s = JSON.parse(effectiveRaw);
+  function normalizeStateSnapshot(s){
+    assertSnapshotShape(s);
+    const d = defaultState();
     try{ delete s.profiles; }catch(_){ }
 
       if(!s.version) s.version = 1;
@@ -756,16 +772,133 @@ if(!s.history) s.history = { undo:[], redo:[] };
           slot.slotTypeId = "musician";
         }
       }
-return s;
-    }catch(e){
-      console.warn("Failed to load state, resetting:", e);
+    return s;
+  }
+
+  function parseStoredState(raw){
+    return normalizeStateSnapshot(JSON.parse(raw));
+  }
+
+  // Never replace a quarantined record with another corrupt record. If storage
+  // cannot preserve it, retain the primary bytes by refusing to overwrite them.
+  function preserveInvalidPrimary(raw){
+    try{
+      const existing = localStorage.getItem(STATE_INVALID_KEY);
+      if(existing !== null && existing !== raw) return false;
+      if(existing === null) localStorage.setItem(STATE_INVALID_KEY, raw);
+      return localStorage.getItem(STATE_INVALID_KEY) === raw;
+    }catch(_){ return false; }
+  }
+
+  function loadState(){
+    let raw;
+    try{
+      raw = localStorage.getItem(STORAGE_KEY);
+      // Preserve the historical production-only legacy migration.
+      if(!raw && APP_SCOPE === "prod"){
+        const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+        if(legacy){
+          const migrated = parseStoredState(legacy);
+          try{
+            localStorage.setItem(STORAGE_KEY, legacy);
+            localStorage.removeItem(LEGACY_STORAGE_KEY);
+          }catch(_){}
+          persistence.load = "ok";
+          return migrated;
+        }
+      }
+      if(raw === null || raw === ""){
+        if(persistence.load === "initial") persistence.load = "empty";
+        return defaultState();
+      }
+      const state = parseStoredState(raw);
+      if(persistence.load === "initial" || persistence.load === "empty") persistence.load = "ok";
+      return state;
+    }catch(error){
+      if(typeof raw === "string" && raw.length){
+        invalidPrimaryRaw = raw;
+        persistence.invalidPreserved = preserveInvalidPrimary(raw);
+      }
+      // The optional mirror may be older than the primary if its last write failed.
+      if(typeof raw === "string" && raw.length){
+        try{
+          const backup = localStorage.getItem(STATE_BACKUP_KEY);
+          if(backup){
+            const recovered = parseStoredState(backup);
+            persistence.load = "recovered";
+            console.warn("OMJN restored a saved backup; verify the show before continuing.");
+            return recovered;
+          }
+        }catch(_){}
+      }
+      persistence.load = "invalid";
+      console.warn("OMJN could not load saved state; showing defaults. Check persistence status before continuing.", error);
       return defaultState();
     }
   }
 
-
   function saveState(state){
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    try{
+      const raw = JSON.stringify(state);
+      if(invalidPrimaryRaw !== null && localStorage.getItem(STORAGE_KEY) === invalidPrimaryRaw){
+        persistence.invalidPreserved = preserveInvalidPrimary(invalidPrimaryRaw);
+        if(!persistence.invalidPreserved) throw new Error("Cannot preserve invalid saved state; refusing to overwrite.");
+      }
+      localStorage.setItem(STORAGE_KEY, raw);
+      persistence.save = "ok";
+    }catch(error){
+      persistence.save = "failed";
+      throw error;
+    }
+    // A mirror is best-effort and bounded. Do not fail a successful primary
+    // save merely because the optional recovery record cannot be written.
+    try{
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if(raw && raw.length <= STATE_BACKUP_MAX_CHARS){
+        assertSnapshotShape(JSON.parse(raw), true);
+        localStorage.setItem(STATE_BACKUP_KEY, raw);
+        persistence.backup = "ok";
+      }else{
+        persistence.backup = "skipped";
+      }
+    }catch(_){ persistence.backup = "failed"; }
+  }
+
+  // Imports use the same legacy normalization, but reject malformed data
+  // before any live state, history or storage is changed.
+  function prepareImportedState(s){
+    assertSnapshotShape(s, true);
+    if(s.version != null && Number(s.version) !== 1) throw new Error("Unsupported show state version.");
+    const ids = new Set();
+    for(const slot of s.queue){
+      if(typeof slot.id !== "string" || !slot.id.trim() || ids.has(slot.id)){
+        throw new Error("Queue entries must have unique, nonempty IDs.");
+      }
+      ids.add(slot.id);
+    }
+    if(s.currentSlotId != null && !ids.has(s.currentSlotId)) throw new Error("Current slot is missing from the queue.");
+    if((s.phase === "LIVE" || s.phase === "PAUSED") && !ids.has(s.currentSlotId)){
+      throw new Error("Live or paused state requires a current slot.");
+    }
+    if(s.timer != null){
+      for(const key of ["elapsedMs","startedAt","pausedAt","baseDurationMs"]){
+        if(s.timer[key] != null && (typeof s.timer[key] !== "number" || !Number.isFinite(s.timer[key]) || s.timer[key] < 0)){
+          throw new Error("Invalid timer field: " + key);
+        }
+      }
+      if(s.timer.running != null && typeof s.timer.running !== "boolean") throw new Error("Invalid timer running flag.");
+    }
+    const normalized = normalizeStateSnapshot(s);
+    // Fill missing legacy preference fields without replacing custom values.
+    const defaults = defaultState();
+    normalized.operatorPrefs = { ...defaults.operatorPrefs, ...normalized.operatorPrefs };
+    normalized.viewerPrefs = { ...defaults.viewerPrefs, ...normalized.viewerPrefs };
+    normalized.settings = { ...defaults.settings, ...normalized.settings };
+    normalized.settings.theme = { ...defaults.settings.theme, ...normalized.settings.theme };
+    normalized.settings.theme.vars = { ...defaults.settings.theme.vars, ...normalized.settings.theme.vars };
+    normalized.settings.theme.viewerCard = { ...defaults.settings.theme.viewerCard, ...normalized.settings.theme.viewerCard };
+    normalized.settings.viewerCues = { ...defaults.settings.viewerCues, ...normalized.settings.viewerCues };
+    return normalized;
   }
 
   function getSlotType(state, slotTypeId){
@@ -1359,18 +1492,20 @@ async function loadBitmapFromFile(f){
   });
 
   function publish(state){
+    const previousSavedAt = state.lastSavedAt;
     try{
       // Stamp save time (used by Operator status banner)
       state.lastSavedAt = now();
       saveState(state);
-      if(bc) bc.postMessage({ type:"STATE", payload: state });
-      else {
-        // fallback: storage event
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      }
     }catch(e){
+      state.lastSavedAt = previousSavedAt;
       console.error("Publish failed:", e);
+      return false;
     }
+    // The successful primary write already delivers the storage fallback.
+    try{ if(bc) bc.postMessage({ type:"STATE", payload: state }); }
+    catch(e){ console.error("State broadcast failed:", e); }
+    return true;
   }
 
   function sendCommand(cmd, payload){
@@ -1563,6 +1698,7 @@ async function loadBitmapFromFile(f){
   return {
     appScope: APP_SCOPE, scopedKey, isAdSlotType, isAllStarJamSlotType, ensureFormA11y,
     uid, defaultState, loadState, saveState, publish, subscribe, sendCommand, subscribeCommand,
+    prepareImportedState, getPersistenceStatus,
     getSlotType, effectiveMinutes, getSlotOriginalScheduledDurationMs, getSlotScheduleAdjustmentMs, getSlotEffectiveScheduledDurationMs, displaySlotTypeLabel, normalizeSlot,
     // House Band
     houseBandInstrumentOptions, houseBandCategories,
