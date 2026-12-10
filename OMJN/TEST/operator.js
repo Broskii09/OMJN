@@ -8610,27 +8610,34 @@ els.showTitle.addEventListener("input", () => {
       return;
     }
     if(cmd === "OPERATOR_END_TO_SPLASH"){
+      if(state.phase === "SPLASH" && !state.currentSlotId) return;
       endToSplash();
       return;
     }
     if(cmd === "OPERATOR_PAUSE"){
+      if(!state.timer.running) return;
       pause();
       return;
     }
     if(cmd === "OPERATOR_RESUME"){
+      if(state.timer.running || !state.currentSlotId) return;
       resume();
       return;
     }
     if(cmd === "OPERATOR_TOGGLE_PAUSE"){
+      if(!state.currentSlotId || (state.phase !== "PAUSED" && !state.timer.running)) return;
       togglePauseResume();
       return;
     }
     if(cmd === "OPERATOR_ADD_SECONDS"){
       const deltaSec = Number(payload?.deltaSec);
-      if(Number.isFinite(deltaSec) && deltaSec !== 0) addSeconds(deltaSec);
+      const cur = state.queue.find(x=>x.id===state.currentSlotId);
+      if(cur && !isUntimedTimerSlot(cur) && Number.isFinite(deltaSec) && deltaSec !== 0) addSeconds(deltaSec);
       return;
     }
     if(cmd === "OPERATOR_RESET_TIMER"){
+      const cur = state.queue.find(x=>x.id===state.currentSlotId);
+      if(!cur || isUntimedTimerSlot(cur)) return;
       resetTimer();
     }
   }
@@ -8638,11 +8645,9 @@ els.showTitle.addEventListener("input", () => {
   // Commands from other tabs (Viewer/Soundboard -> Operator).
   if(typeof OMJN.subscribeCommand === "function"){
     OMJN.subscribeCommand((msg) => {
-      try{
-        if(!msg || msg.type !== "CMD") return;
-        const cmd = String(msg.cmd || "");
-        runOperatorCommand(cmd, msg.payload || {});
-      }catch(_){ }
+      if(!msg || msg.type !== "CMD") return;
+      const cmd = String(msg.cmd || "");
+      return runOperatorCommand(cmd, msg.payload || {});
     });
   }
 
