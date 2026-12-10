@@ -134,6 +134,13 @@ function build(repo, ref, out) {
     assert(type === "blob" && /^100(644|755)$/.test(mode), "Non-regular runtime file: " + name);
     files.set(name, git(repo, "cat-file", "blob", object));
   }
+  // Stamp source identity before runtime hashing (no self-hash cycle).
+  const marker='const LOADED_RELEASE_SOURCE = "__OMJN_RELEASE_SOURCE__";';
+  const shared=files.get("shared.js").toString("utf8");
+  if(shared.includes(marker)){
+    assert(shared.split(marker).length===2,"Duplicate loaded source marker");
+    files.set("shared.js",Buffer.from(shared.replace(marker,'const LOADED_RELEASE_SOURCE = "'+ref+'";')));
+  }
   const updatedAt = git(repo, "show", "-s", "--format=%cI", ref).toString().trim();
   return createBundle(files, { commit: ref, updatedAt }, "test", resolvedOut);
 }
@@ -172,6 +179,8 @@ function verify(dir) {
   const versionBytes = payload.get("site-version.json");
   payload.delete("site-version.json");
   validateReferences(payload);
+  const stamp=/const LOADED_RELEASE_SOURCE = "([^"]+)";/.exec(payload.get("shared.js").toString("utf8"));
+  if(stamp)assert(stamp[1]===manifest.sourceCommit,"Loaded source stamp mismatch");
   const fingerprint = digest(json(orderedEntries(payload)));
   assert(manifest.runtimeSha256 === fingerprint, "Runtime fingerprint mismatch");
   assert(manifest.version === manifest.sourceCommit + "-" + fingerprint.slice(0,16) + "-" + manifest.environment, "Version identity mismatch");

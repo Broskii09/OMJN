@@ -1473,7 +1473,12 @@ function setStatus(msg, isErr=false){
     return entry.promise;
   }
 
+  let pendingSoundPlays=0;
   async function playSound(sound){
+    pendingSoundPlays++;
+    try{return await playSoundInternal(sound);}finally{pendingSoundPlays--;}
+  }
+  async function playSoundInternal(sound){
     if(!audioEnabled || ctx.state !== "running"){
       const ready = await ensureAudioReady();
       if(!ready){
@@ -1944,12 +1949,42 @@ els.refresh.addEventListener("click", refreshFromDrive);
     return confirm(`End performance and return to Splash? (Current: "${soundboardSlotLabel(current)}")`);
   }
 
+  let latestOperatorRequest = 0;
+  function showOperatorCommandStatus(message, isErr=false){
+    let el = document.getElementById("sbOperatorCommandStatus");
+    if(!el){
+      el = document.createElement("div");
+      el.id = "sbOperatorCommandStatus";
+      el.className = "small";
+      el.setAttribute("role","status");
+      el.setAttribute("aria-live","polite");
+      el.style.marginTop = "6px";
+      const anchor = els.status || document.getElementById("sbShowStatus");
+      if(anchor) anchor.insertAdjacentElement("afterend",el);
+      else document.body.appendChild(el);
+    }
+    el.textContent = message;
+    el.style.color = isErr ? "var(--danger,#ff6b6b)" : "";
+  }
   function sendOperatorCommand(cmd, payload = null){
+    const request = ++latestOperatorRequest;
     if(typeof OMJN === "undefined" || typeof OMJN.sendCommand !== "function"){
-      setStatus("Operator command channel unavailable.", true);
+      showOperatorCommandStatus("Operator command channel unavailable.", true);
       return;
     }
-    OMJN.sendCommand(cmd, payload);
+    showOperatorCommandStatus("Operator command pending…");
+    Promise.resolve(OMJN.sendCommand(cmd, payload)).then(result=>{
+      if(request !== latestOperatorRequest) return;
+      if(result?.status === "applied"){
+        showOperatorCommandStatus("Operator command confirmed (revision " + result.revision + ").");
+      }else if(result?.status === "rejected"){
+        showOperatorCommandStatus("Operator command rejected: " + (result.reason || "no change") + ".",true);
+      }else{
+        showOperatorCommandStatus("Operator command unconfirmed — check the show before retrying.",true);
+      }
+    }).catch(()=>{
+      if(request === latestOperatorRequest) showOperatorCommandStatus("Operator command unconfirmed — check the show before retrying.",true);
+    });
   }
 
   function start(){
@@ -2356,6 +2391,7 @@ initEmbeds();
 
   // Tick timer display
 
+  OMJN.setRefreshGuard(()=>playing.size||pendingSoundPlays?"Wait for Soundboard playback or pending audio.":"");
   setInterval(renderMeta, 250);
   renderMeta();
 

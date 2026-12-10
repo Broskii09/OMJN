@@ -4,6 +4,8 @@
  */
 const OMJN = (() => {
   const LEGACY_STORAGE_KEY = "omjn.showState.v1";
+  // Release tooling stamps the exact source commit into packaged shared.js.
+  const LOADED_RELEASE_SOURCE = "__OMJN_RELEASE_SOURCE__";
 
 // Scope storage by path so /OMJN and /OMJN/TEST don't share state.
 // GitHub Pages uses a single origin (broskii09.github.io), and Web Storage + IndexedDB + BroadcastChannel
@@ -27,6 +29,82 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     return "omjn." + APP_SCOPE + "." + s;
   }
 
+  // ---- Operator authority (same origin / storage partition / environment) ----
+  // Cooperating TEST Operators hold an exclusive Web Lock for the lifetime of
+  // their control session. Never steal a lock from a potentially live show.
+  let operatorOwnership = "idle";
+  let operatorAttempt = 0;
+  let releaseOwnerLock = null;
+  let pendingOwnerResolve = null;
+  let pendingOwnerRequest = null;
+  const ownerMediaTransactions = new Set();
+  const OWNER_TOKEN_KEY = scopedKey("operator.owner.token.v1");
+  let ownerToken = null;
+
+  function getOperatorOwnershipStatus(){ return operatorOwnership; }
+  function hasOperatorOwnership(){ return operatorOwnership === "active"; }
+  function getOperatorSession(){ return hasOperatorOwnership() ? operatorAttempt : null; }
+  function isOperatorSession(session){ return session !== null && session === getOperatorSession(); }
+
+  function requestOperatorOwnership(){
+    if(hasOperatorOwnership()) return Promise.resolve(true);
+    if(operatorOwnership === "pending") return pendingOwnerRequest;
+    if(!globalThis.navigator?.locks?.request){
+      operatorOwnership = "unsupported";
+      return Promise.resolve(false);
+    }
+    const attempt = ++operatorAttempt;
+    operatorOwnership = "pending";
+    pendingOwnerRequest = new Promise(resolve => {
+      pendingOwnerResolve = resolve;
+      const settle = (status, value) => {
+        if(attempt !== operatorAttempt) return;
+        operatorOwnership = status;
+        pendingOwnerResolve = null;
+        resolve(value);
+      };
+      try{
+        navigator.locks.request(scopedKey("operator.owner.v1"), { mode:"exclusive", ifAvailable:true }, async lock => {
+          if(attempt !== operatorAttempt) return;
+          if(!lock){ settle("standby", false); return; }
+          const held = new Promise(unlock => { releaseOwnerLock = unlock; });
+          settle("active", true);
+          await held;
+        }).catch(error => {
+          if(attempt !== operatorAttempt) return;
+          releaseOwnerLock = null;
+          console.error("Operator lock failed:", error);
+          settle("error", false);
+        });
+      }catch(error){
+        console.error("Operator lock request failed:", error);
+        settle("error", false);
+      }
+    });
+    return pendingOwnerRequest;
+  }
+
+  function releaseOperatorOwnership(){
+    ++operatorAttempt;
+    try{ if(ownerToken && localStorage.getItem(OWNER_TOKEN_KEY) === ownerToken) localStorage.removeItem(OWNER_TOKEN_KEY); }catch(_){}
+    ownerToken = null;
+    // Abort uncommitted media transactions before relinquishing authority.
+    for(const tx of ownerMediaTransactions){ try{ tx.abort(); }catch(_){} }
+    ownerMediaTransactions.clear();
+    const unlock = releaseOwnerLock;
+    const settle = pendingOwnerResolve;
+    releaseOwnerLock = null;
+    pendingOwnerResolve = null;
+    pendingOwnerRequest = null;
+    operatorOwnership = "standby";
+    if(settle) settle(false);
+    if(unlock) unlock();
+  }
+
+  window.addEventListener("pagehide", () => {
+    if(operatorOwnership === "active" || operatorOwnership === "pending") releaseOperatorOwnership();
+  });
+
   // ---- Site update prompt ----
   const SITE_VERSION_URL = "./site-version.json";
   const SITE_UPDATE_POLL_MS = 15000;
@@ -43,6 +121,79 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
   let siteVersionLastCheckedAt = 0;
   let siteVersionLastError = "";
   let siteVersionLastReason = "";
+
+  const TAB_DIAGNOSTIC_PREFIX=scopedKey("tabDiagnostics.v1.");
+  const TAB_DIAGNOSTIC_TTL=8000, TAB_DIAGNOSTIC_LIMIT=64;
+  const runtimeProtocol="omjn-3f2", tabId=uid("tab");
+  const tabRole=(()=>{const p=String(location.pathname).split("/").pop().toLowerCase();return p==="operator.html"?"operator":p==="viewer.html"?"viewer":p==="soundboard.html"?"soundboard":"landing";})();
+  let diagnosticProvider=null, diagnosticSuspended=false, refreshGuard=null;
+  function getLoadedReleaseSource(){return /^[a-f0-9]{40}$/.test(LOADED_RELEASE_SOURCE)?LOADED_RELEASE_SOURCE:"";}
+  function markerSource(version){return /^([a-f0-9]{40})-[a-f0-9]{16}-(test|prod)$/.exec(String(version||""))?.[1]||"";}
+  function loadedSourceMismatch(){const loaded=getLoadedReleaseSource(),latest=markerSource(siteVersionLatest);return !!(loaded&&latest&&loaded!==latest);}
+  function getRefreshSafety(){
+    try{
+      const raw=localStorage.getItem(STORAGE_KEY);
+      if(raw!==null){
+        const s=JSON.parse(raw);assertSnapshotShape(s,true);
+        if(s.phase!=="SPLASH"||s.currentSlotId!=null||s.timer?.running!==false)return {safe:false,reason:"Wait until the show is off air (Splash)."};
+        if(s.viewerPrefs?.crowdPrompts?.enabled)return {safe:false,reason:"Turn off the active Crowd Prompt first."};
+      }else if(localStorage.getItem(STATE_BACKUP_KEY)!==null||localStorage.getItem(STATE_INVALID_KEY)!==null){
+        return {safe:false,reason:"Saved show unavailable; verify recovery before refreshing."};
+      }
+      if(hasOperatorOwnership()&&(persistence.save==="failed"||persistence.conflict))return {safe:false,reason:"Resolve the saved-state warning before refreshing."};
+      if(ownerMediaTransactions.size||pendingCommands.size)return {safe:false,reason:"Wait for pending media or remote commands."};
+      if(refreshGuard){const reason=refreshGuard();if(reason)return {safe:false,reason:String(reason)};}
+      return {safe:true,reason:"Off air; refresh manually when ready."};
+    }catch(_){return {safe:false,reason:"Show or local operation status unknown; verify before refreshing."};}
+  }
+  function setRefreshGuard(guard){refreshGuard=typeof guard==="function"?guard:null;updateRefreshSafety();}
+  function updateRefreshSafety(){
+    if(!siteUpdatePrompt||siteUpdatePrompt.hidden)return;
+    const s=getRefreshSafety(),button=siteUpdatePrompt.querySelector('[data-action="refresh"]'),note=siteUpdatePrompt.querySelector('[data-role="safety"]');
+    if(button){button.disabled=!s.safe;button.title=s.reason;}
+    if(note&&note.textContent!==s.reason)note.textContent=s.reason;
+  }
+  function writeTabDiagnostic(){
+    if(diagnosticSuspended)return;
+    try{
+      const info={id:tabId,role:tabRole,at:now(),visible:!document.hidden,runtimeProtocol,
+        loadedSource:getLoadedReleaseSource(),observedVersion:siteVersionBaseline,latestVersion:siteVersionLatest,
+        detail:diagnosticProvider?diagnosticProvider():null};
+      const raw=JSON.stringify(info);if(raw.length<=4096)localStorage.setItem(TAB_DIAGNOSTIC_PREFIX+tabId,raw);
+    }catch(_){}
+  }
+  function setTabDiagnosticProvider(provider){diagnosticProvider=typeof provider==="function"?provider:null;writeTabDiagnostic();}
+  function getTabDiagnostics(){
+    const result={available:true,partial:false,stale:0,tabs:[]};
+    try{
+      const stamp=now(),loaded=getLoadedReleaseSource(),count=localStorage.length;
+      if(count>4096)result.partial=true;
+      for(let i=0;i<Math.min(count,4096);i++){
+        const key=localStorage.key(i);if(!key?.startsWith(TAB_DIAGNOSTIC_PREFIX))continue;
+        try{
+          const raw=localStorage.getItem(key);if(!raw||raw.length>4096){result.partial=true;continue;}
+          const r=JSON.parse(raw);
+          if(!r||typeof r.id!=="string"||r.id.length>160||key!==TAB_DIAGNOSTIC_PREFIX+r.id||!["operator","viewer","soundboard","landing"].includes(r.role)||!Number.isFinite(r.at)){result.partial=true;continue;}
+          const age=stamp-r.at;if(age>TAB_DIAGNOSTIC_TTL||age< -2000){result.stale++;continue;}
+          if(result.tabs.length>=TAB_DIAGNOSTIC_LIMIT){result.partial=true;continue;}
+          const other=/^[a-f0-9]{40}$/.test(r.loadedSource||"")?r.loadedSource:"";
+          let versionState="unknown";
+          if(typeof r.runtimeProtocol==="string"&&r.runtimeProtocol!==runtimeProtocol)versionState="different";
+          else if(loaded&&other)versionState=loaded===other?"same":"different";
+          else if(siteVersionBaseline&&typeof r.observedVersion==="string"&&r.observedVersion&&r.observedVersion!==siteVersionBaseline)versionState="marker-diff";
+          result.tabs.push({...r,loadedSource:other,age:Math.max(0,age),versionState});
+        }catch(_){result.partial=true;}
+      }
+    }catch(_){result.available=false;result.partial=true;}
+    result.tabs.sort((a,b)=>a.role.localeCompare(b.role)||a.id.localeCompare(b.id));return result;
+  }
+  function initTabDiagnostics(){
+    writeTabDiagnostic();
+    setInterval(()=>{writeTabDiagnostic();updateRefreshSafety();},1000);
+    window.addEventListener("pagehide",()=>{diagnosticSuspended=true;try{localStorage.removeItem(TAB_DIAGNOSTIC_PREFIX+tabId);}catch(_){}});
+    window.addEventListener("pageshow",()=>{diagnosticSuspended=false;writeTabDiagnostic();updateRefreshSafety();});
+    window.addEventListener("omjn:site-version",()=>{writeTabDiagnostic();updateRefreshSafety();});
+  }
 
   function readDismissedSiteUpdateVersion(){
     try{
@@ -81,11 +232,13 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     const dismissedVersion = readDismissedSiteUpdateVersion();
     const currentVersion = siteVersionBaseline || "";
     const latestVersion = siteVersionLatest || siteVersionBaseline || "";
-    const updateAvailable = !!(currentVersion && latestVersion && latestVersion !== currentVersion);
+    const updateAvailable = loadedSourceMismatch() || !!(currentVersion && latestVersion && latestVersion !== currentVersion);
     const promptVisible = !!(siteUpdatePrompt && siteUpdatePrompt.isConnected && !siteUpdatePrompt.hidden && siteUpdatePrompt.classList.contains("isVisible"));
     return {
       currentVersion,
       latestVersion,
+      loadedSource:getLoadedReleaseSource(),
+      loadedSourceMismatch:loadedSourceMismatch(),
       dismissedVersion,
       updateAvailable,
       promptVisible,
@@ -132,6 +285,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
       '<div class="omjnRefreshPromptBody">',
       '  <div class="omjnRefreshPromptTitle" data-role="title">Refresh available</div>',
       '  <div class="omjnRefreshPromptText" data-role="text">A newer version of this page is ready.</div>',
+      '  <div class="small" data-role="safety"></div>',
       '  <div class="omjnRefreshPromptActions">',
       '    <button class="btn primary tiny" type="button" data-action="refresh">Refresh</button>',
       '    <button class="btn tiny" type="button" data-action="dismiss">Dismiss</button>',
@@ -141,6 +295,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     prompt.addEventListener("click", (e) => {
       const action = e.target?.closest?.("[data-action]")?.getAttribute("data-action");
       if(action === "refresh"){
+        if(!getRefreshSafety().safe){updateRefreshSafety();return;}
         location.reload();
         return;
       }
@@ -205,6 +360,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     prompt.dataset.dismissVersion = dismissVersion;
     prompt.hidden = false;
     prompt.classList.add("isVisible");
+    updateRefreshSafety();
     dispatchSiteVersionEvent(mode === "update");
   }
 
@@ -221,12 +377,12 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
       if(!siteVersionBaseline){
         siteVersionBaseline = version;
         syncSiteVersionAttributes();
-        dispatchSiteVersionEvent(false);
-        hideSiteUpdatePrompt();
+        if(loadedSourceMismatch())showSiteUpdatePrompt(version,{mode:"update"});
+        else {dispatchSiteVersionEvent(false);hideSiteUpdatePrompt();}
         return getSiteUpdateStatus();
       }
       syncSiteVersionAttributes();
-      if(version !== siteVersionBaseline){
+      if(version !== siteVersionBaseline || loadedSourceMismatch()){
         dispatchSiteVersionEvent(true);
         showSiteUpdatePrompt(version, { mode: "update" });
       }else{
@@ -513,27 +669,76 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
     };
   }
 
-  function loadState(){
-  try{
-    const raw = localStorage.getItem(STORAGE_KEY);
-    const d = defaultState();
-
-    // One-time migration: PROD picks up legacy unscoped key, then deletes it.
-    let effectiveRaw = raw;
-    if(!effectiveRaw && APP_SCOPE === "prod"){
-      const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
-      if(legacy){
-        effectiveRaw = legacy;
-        try{
-          localStorage.setItem(STORAGE_KEY, legacy);
-          localStorage.removeItem(LEGACY_STORAGE_KEY);
-        }catch(_){}
-      }
+  // Keep the v1 primary key and existing field migrations compatible with saved shows.
+  const STATE_BACKUP_KEY = scopedKey("showState.lastGood.v1");
+  const STATE_INVALID_KEY = scopedKey("showState.invalid.v1");
+  const STATE_BACKUP_MAX_CHARS = 256 * 1024;
+  const persistence = { load:"initial", save:"idle", backup:"idle", invalidPreserved:false, conflict:false };
+  let invalidPrimaryRaw = null;
+  // Cache only a validated primary string, never a default or recovered copy.
+  let lastValidatedPrimaryRaw;
+  let expectedPrimaryRaw;
+  let baselineOwnerSession = null;
+  let committedRevision = 0;
+  let committedLineage = null;
+  let saveAttemptCount = 0;
+  function getCommittedRevision(){ return committedRevision; }
+  // A lightweight identity for pairing history with the exact primary bytes.
+  // This is an accidental-mismatch detector, not a cryptographic signature.
+  function getCommittedStateIdentity(){
+    if(typeof expectedPrimaryRaw !== "string") return null;
+    let h = 2166136261;
+    for(let i=0;i<expectedPrimaryRaw.length;i++){
+      h = Math.imul(h ^ expectedPrimaryRaw.charCodeAt(i), 16777619);
     }
+    return committedRevision + ":" + expectedPrimaryRaw.length + ":" + (h >>> 0).toString(16);
+  }
 
-    if(!effectiveRaw) return d;
+  function getPersistenceStatus(){
+    return { ...persistence };
+  }
 
-    const s = JSON.parse(effectiveRaw);
+  function isRecord(value){
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function assertSnapshotShape(s, requireQueue=false){
+    if(!isRecord(s)) throw new Error("Show state must be a JSON object.");
+    if(s.version != null && s.version !== 1 && s.version !== "1"){
+      const error = new Error("Unsupported show state version.");
+      error.code = "UNSUPPORTED_STATE_VERSION";
+      throw error;
+    }
+    if((requireQueue || s.queue !== undefined) && !Array.isArray(s.queue)){
+      throw new Error("Show state queue must be an array.");
+    }
+    if(Array.isArray(s.queue) && s.queue.some(slot => !isRecord(slot))){
+      throw new Error("Show state contains an invalid queue entry.");
+    }
+    if(s.phase != null && !["SPLASH","LIVE","PAUSED"].includes(s.phase)){
+      throw new Error("Invalid show phase.");
+    }
+    for(const key of ["operatorPrefs","viewerPrefs","timer","settings","assetsIndex","transitionForecast","splash"]){
+      if(s[key] != null && !isRecord(s[key])) throw new Error("Invalid show state field: " + key);
+    }
+    // Reject nested scalar/array containers that legacy migration would treat
+    // as mutable objects. Missing containers remain supported for old v1 saves.
+    const nestedRecords = [
+      s.viewerPrefs?.sponsorBug, s.viewerPrefs?.crowdPrompts,
+      s.settings?.theme, s.settings?.theme?.vars, s.settings?.theme?.viewerCard,
+      s.settings?.viewerCues, s.houseBandQueues
+    ];
+    if(nestedRecords.some(value => value != null && !isRecord(value))){
+      throw new Error("Invalid nested show state field.");
+    }
+    if(s.slotTypes != null && (!Array.isArray(s.slotTypes) || s.slotTypes.some(type => !isRecord(type)))){
+      throw new Error("Invalid show slot types.");
+    }
+  }
+
+  function normalizeStateSnapshot(s){
+    assertSnapshotShape(s);
+    const d = defaultState();
     try{ delete s.profiles; }catch(_){ }
 
       if(!s.version) s.version = 1;
@@ -756,16 +961,261 @@ if(!s.history) s.history = { undo:[], redo:[] };
           slot.slotTypeId = "musician";
         }
       }
-return s;
-    }catch(e){
-      console.warn("Failed to load state, resetting:", e);
+    return s;
+  }
+
+  function parseStoredState(raw){
+    const parsed = JSON.parse(raw);
+    assertSnapshotShape(parsed, true);
+    if(parsed.stateLineage !== undefined && (typeof parsed.stateLineage !== "string" || !parsed.stateLineage || parsed.stateLineage.length > 128)){
+      throw new Error("Invalid persisted state lineage.");
+    }
+    if(parsed.stateRevision !== undefined && (!Number.isSafeInteger(parsed.stateRevision) || parsed.stateRevision < 0)){
+      throw new Error("Invalid persisted state revision.");
+    }
+    return normalizeStateSnapshot(parsed);
+  }
+
+  // Never replace a quarantined record with another corrupt record. If storage
+  // cannot preserve it, retain the primary bytes by refusing to overwrite them.
+  function preserveInvalidPrimary(raw){
+    try{
+      const existing = localStorage.getItem(STATE_INVALID_KEY);
+      if(existing !== null && existing !== raw) return false;
+      if(existing === null) localStorage.setItem(STATE_INVALID_KEY, raw);
+      return localStorage.getItem(STATE_INVALID_KEY) === raw;
+    }catch(_){ return false; }
+  }
+
+  // Observer reads must not rebase the active writer, even if a developer
+  // console, diagnostics or another caller asks for the latest snapshot.
+  function observeState(){
+    let raw;
+    try{
+      raw = localStorage.getItem(STORAGE_KEY);
+      if(raw === null){
+        const legacy = APP_SCOPE === "prod" ? localStorage.getItem(LEGACY_STORAGE_KEY) : null;
+        return legacy ? parseStoredState(legacy) : defaultState();
+      }
+      const snapshot = parseStoredState(raw);
+      seedObserverCursor(raw, snapshot);
+      return snapshot;
+    }catch(error){
+      if(typeof raw === "string" && error.code !== "UNSUPPORTED_STATE_VERSION"){
+        try{ const backup = localStorage.getItem(STATE_BACKUP_KEY); if(backup) return parseStoredState(backup); }catch(_){}
+      }
       return defaultState();
     }
   }
 
+  function loadState(options = {}){
+    const session = getOperatorSession();
+    if(options.freshOwner !== true || session === null || session === baselineOwnerSession) return observeState();
+    baselineOwnerSession = session;
+    ownerToken = uid("owner");
+    try{ localStorage.setItem(OWNER_TOKEN_KEY,ownerToken); }catch(_){ /* lock still authoritative */ }
+    committedRevision = 0;
+    committedLineage = null;
+    {
+      Object.assign(persistence, {load:"initial",save:"idle",backup:"idle",invalidPreserved:false,conflict:false});
+      invalidPrimaryRaw = null;
+      lastValidatedPrimaryRaw = undefined;
+      expectedPrimaryRaw = undefined;
+    }
+    let raw;
+    try{
+      raw = localStorage.getItem(STORAGE_KEY);
+      expectedPrimaryRaw = raw;
+      // Preserve the historical production-only legacy migration.
+      if(raw === null && APP_SCOPE === "prod"){
+        const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+        if(legacy){
+          const migrated = parseStoredState(legacy);
+          try{
+            localStorage.setItem(STORAGE_KEY, legacy);
+            localStorage.removeItem(LEGACY_STORAGE_KEY);
+            lastValidatedPrimaryRaw = legacy;
+            expectedPrimaryRaw = legacy;
+          }catch(_){}
+          persistence.load = "ok";
+          committedRevision = revisionOf(migrated);
+          committedLineage = migrated.stateLineage || null;
+          if(expectedPrimaryRaw === legacy) rememberCanonical(legacy,migrated);
+          return migrated;
+        }
+      }
+      if(raw === null){
+        lastValidatedPrimaryRaw = null;
+        if(persistence.load === "initial") persistence.load = "empty";
+        return defaultState();
+      }
+      const state = parseStoredState(raw);
+      committedRevision = revisionOf(state);
+      committedLineage = state.stateLineage || null;
+      rememberCanonical(raw,state);
+      lastValidatedPrimaryRaw = raw;
+      if(persistence.load === "initial" || persistence.load === "empty") persistence.load = "ok";
+      return state;
+    }catch(error){
+      if(typeof raw === "string"){
+        invalidPrimaryRaw = raw;
+        persistence.invalidPreserved = preserveInvalidPrimary(raw);
+      }
+      // The optional mirror may be older than the primary if its last write failed.
+      // An unknown future version is not corruption to repair by downgrading.
+      if(typeof raw === "string" && error.code !== "UNSUPPORTED_STATE_VERSION"){
+        try{
+          const backup = localStorage.getItem(STATE_BACKUP_KEY);
+          if(backup){
+            const recovered = parseStoredState(backup);
+            committedRevision = revisionOf(recovered);
+            persistence.load = "recovered";
+            console.warn("OMJN restored a saved backup; verify the show before continuing.");
+            return recovered;
+          }
+        }catch(_){}
+      }
+      persistence.load = "invalid";
+      console.warn("OMJN could not load saved state; showing defaults. Check persistence status before continuing.", error);
+      return defaultState();
+    }
+  }
 
-  function saveState(state){
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  function revisionOf(state){
+    const revision = state?.stateRevision;
+    return Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
+  }
+
+  function saveState(state, options = {}){
+    saveAttemptCount++;
+    let raw;
+    let replacingInvalid = false;
+    const oldRevision = state?.stateRevision;
+    const hadRevision = Object.prototype.hasOwnProperty.call(state || {}, "stateRevision");
+    const oldLineage = state?.stateLineage;
+    const hadLineage = Object.prototype.hasOwnProperty.call(state || {}, "stateLineage");
+    try{
+      if(!hasOperatorOwnership() || baselineOwnerSession !== getOperatorSession()) throw new Error("Only an initialized active Operator can save show state.");
+      assertSnapshotShape(state, true);
+      const currentRaw = localStorage.getItem(STORAGE_KEY);
+      // Corruption can occur after boot (e.g. another tab or a storage edit).
+      // Inspect changed bytes before any overwrite, without re-normalizing
+      // the known primary on every action. Revision conflicts are Phase 3B.
+      if(currentRaw !== null && currentRaw !== lastValidatedPrimaryRaw && currentRaw !== invalidPrimaryRaw){
+        try{
+          parseStoredState(currentRaw);
+          lastValidatedPrimaryRaw = currentRaw;
+        }catch(_){
+          invalidPrimaryRaw = currentRaw;
+          persistence.load = "invalid";
+        }
+      }
+      if(invalidPrimaryRaw !== null && currentRaw === invalidPrimaryRaw){
+        persistence.invalidPreserved = preserveInvalidPrimary(invalidPrimaryRaw);
+        if(!persistence.invalidPreserved) throw new Error("Cannot preserve invalid saved state; refusing to overwrite.");
+      }
+      // A failed initial read must not permit a default snapshot to overwrite
+      // a valid saved show if storage later becomes available.
+      if(persistence.load === "invalid" && options.replaceInvalid !== true){
+        throw new Error("Saved state unavailable or invalid. Reload, or confirm a new show or import before replacing it.");
+      }
+      // Compare the exact stored bytes accepted at load/last commit. This is
+      // an optimistic conflict guard, not atomic fencing of legacy writers.
+      if(currentRaw !== expectedPrimaryRaw && !(options.replaceInvalid === true && persistence.load === "invalid" && currentRaw === invalidPrimaryRaw)){
+        persistence.conflict = true;
+        throw new Error("Saved show changed outside this Operator. Reload before continuing.");
+      }
+      replacingInvalid = persistence.load === "invalid";
+      if(committedRevision >= Number.MAX_SAFE_INTEGER) throw new Error("State revision limit reached.");
+      // Imported and historical revisions never rewind the current session.
+      state.stateRevision = committedRevision + 1;
+      // An initial/migrated show or a recovery starts a fresh lineage.
+      // Imported and historical metadata never controls the live sequence.
+      state.stateLineage = committedLineage || uid("lineage");
+      raw = JSON.stringify(state);
+      localStorage.setItem(STORAGE_KEY, raw);
+      committedRevision = state.stateRevision;
+      committedLineage = state.stateLineage;
+      expectedPrimaryRaw = raw;
+      rememberCanonical(raw,state);
+      persistence.conflict = false;
+      lastValidatedPrimaryRaw = raw;
+      invalidPrimaryRaw = null;
+      persistence.save = "ok";
+      if(replacingInvalid) persistence.load = "replaced";
+    }catch(error){
+      if(state && typeof state === "object"){
+        if(hadRevision) state.stateRevision = oldRevision;
+        else delete state.stateRevision;
+        if(hadLineage) state.stateLineage = oldLineage;
+        else delete state.stateLineage;
+      }
+      persistence.save = "failed";
+      throw error;
+    }
+    // A mirror is best-effort and bounded. Do not fail a successful primary
+    // save merely because the optional recovery record cannot be written.
+    try{
+      if(raw && raw.length <= STATE_BACKUP_MAX_CHARS){
+        assertSnapshotShape(JSON.parse(raw), true);
+        localStorage.setItem(STATE_BACKUP_KEY, raw);
+        persistence.backup = "ok";
+      }else{
+        persistence.backup = "skipped";
+      }
+    }catch(_){ persistence.backup = "failed"; }
+  }
+
+  // Imports use the same legacy normalization, but reject malformed data
+  // before any live state, history or storage is changed.
+  // All local media pointers consumed by Viewer. Keep this registry shared
+  // by history restoration, diagnostics and portable archive validation.
+  function mediaReferences(snapshot){
+    const refs = [];
+    const add = (container,key,kind) => {
+      const id = container?.[key];
+      if(typeof id === "string" && id) refs.push({container,key,id,kind});
+    };
+    for(const slot of snapshot.queue || []){
+      add(slot?.media,"imageAssetId","performer-image");
+      // Match Viewer’s legacy sourceMode fallback and case normalization.
+      if(String(slot?.ad?.source || slot?.ad?.sourceMode || "").toLowerCase() === "upload") add(slot.ad,"assetId",String(slot.ad.kind || "").toLowerCase() === "video" || slot.slotTypeId === "ad_video" ? "video-ad" : "graphic-ad");
+    }
+    add(snapshot.viewerPrefs?.sponsorBug,"uploadAssetId","sponsor-image");
+    return refs;
+  }
+  function prepareImportedState(s){
+    assertSnapshotShape(s, true);
+    const ids = new Set();
+    for(const slot of s.queue){
+      if(typeof slot.id !== "string" || !slot.id.trim() || ids.has(slot.id)){
+        throw new Error("Queue entries must have unique, nonempty IDs.");
+      }
+      ids.add(slot.id);
+    }
+    if(s.currentSlotId != null && !ids.has(s.currentSlotId)) throw new Error("Current slot is missing from the queue.");
+    if((s.phase === "LIVE" || s.phase === "PAUSED") && !ids.has(s.currentSlotId)){
+      throw new Error("Live or paused state requires a current slot.");
+    }
+    if(s.timer != null){
+      for(const key of ["elapsedMs","startedAt","pausedAt","baseDurationMs"]){
+        if(s.timer[key] != null && (typeof s.timer[key] !== "number" || !Number.isFinite(s.timer[key]) || s.timer[key] < 0)){
+          throw new Error("Invalid timer field: " + key);
+        }
+      }
+      if(s.timer.running != null && typeof s.timer.running !== "boolean") throw new Error("Invalid timer running flag.");
+    }
+    const normalized = normalizeStateSnapshot(s);
+    // Fill missing legacy preference fields without replacing custom values.
+    const defaults = defaultState();
+    normalized.operatorPrefs = { ...defaults.operatorPrefs, ...normalized.operatorPrefs };
+    normalized.viewerPrefs = { ...defaults.viewerPrefs, ...normalized.viewerPrefs };
+    normalized.settings = { ...defaults.settings, ...normalized.settings };
+    normalized.settings.theme = { ...defaults.settings.theme, ...normalized.settings.theme };
+    normalized.settings.theme.vars = { ...defaults.settings.theme.vars, ...normalized.settings.theme.vars };
+    normalized.settings.theme.viewerCard = { ...defaults.settings.theme.viewerCard, ...normalized.settings.theme.viewerCard };
+    normalized.settings.viewerCues = { ...defaults.settings.viewerCues, ...normalized.settings.viewerCues };
+    return normalized;
   }
 
   function getSlotType(state, slotTypeId){
@@ -1252,34 +1702,340 @@ function houseBandActiveMembersByCategory(state){
     });
   }
 
-  async function putAsset(assetId, blob){
+  async function writeAsset(assetId, blob, remove, session, canDelete){
+    if(!isOperatorSession(session)) throw new Error("Operator control ended before media operation.");
     const db = await openAssetDB();
+    if(!isOperatorSession(session)){ db.close(); throw new Error("Operator control ended before media operation."); }
+    // Recheck reachability after asynchronous database opening, immediately before scheduling deletion.
+    if(remove && canDelete){
+      try{ if(!canDelete(assetId)){ db.close(); return false; } }
+      catch(error){ db.close(); throw error; }
+    }
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(ASSET_DB.store, "readwrite");
-      tx.objectStore(ASSET_DB.store).put(blob, assetId);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => reject(tx.error);
+      let tx;
+      try{
+        tx = db.transaction(ASSET_DB.store, "readwrite");
+        ownerMediaTransactions.add(tx);
+        const finish = error => {
+          ownerMediaTransactions.delete(tx);
+          db.close();
+          if(error) reject(error);
+          else if(!isOperatorSession(session)) reject(new Error("Operator control ended during media operation."));
+          else resolve(true);
+        };
+        tx.oncomplete = () => finish(null);
+        tx.onabort = () => finish(tx.error || new Error("Media transaction aborted."));
+        // The transaction abort handler owns cleanup for request errors.
+        if(remove) tx.objectStore(ASSET_DB.store).delete(assetId);
+        else tx.objectStore(ASSET_DB.store).put(blob, assetId);
+      }catch(error){
+        if(tx){ ownerMediaTransactions.delete(tx); try{tx.abort();}catch(_){} }
+        db.close();
+        reject(error);
+      }
     });
+  }
+
+  function putAsset(assetId, blob, session = getOperatorSession()){
+    return writeAsset(assetId, blob, false, session);
   }
 
   async function getAsset(assetId){
     const db = await openAssetDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(ASSET_DB.store, "readonly");
-      const req = tx.objectStore(ASSET_DB.store).get(assetId);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(req.error);
+      try{
+        const tx = db.transaction(ASSET_DB.store, "readonly");
+        const req = tx.objectStore(ASSET_DB.store).get(assetId);
+        tx.oncomplete = () => { db.close(); resolve(req.result || null); };
+        tx.onabort = () => { db.close(); reject(tx.error || new Error("Media read aborted.")); };
+      }catch(error){ db.close(); reject(error); }
     });
   }
 
-  async function deleteAsset(assetId){
+  async function listAssetKeys(){
     const db = await openAssetDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(ASSET_DB.store, "readwrite");
-      tx.objectStore(ASSET_DB.store).delete(assetId);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => reject(tx.error);
+    return new Promise((resolve,reject)=>{
+      try{
+        const tx = db.transaction(ASSET_DB.store,"readonly");
+        const req = tx.objectStore(ASSET_DB.store).getAllKeys();
+        tx.oncomplete = ()=>{ db.close(); resolve(req.result); };
+        tx.onabort = ()=>{ db.close(); reject(tx.error || new Error("Asset inventory read aborted.")); };
+      }catch(error){ db.close(); reject(error); }
     });
+  }
+
+  // Read-only bounded inventory. Blob sizes are logical payload sizes, not
+  // disk allocation; cursor enumeration avoids reading all payload bytes.
+  async function getAssetStorageSummary(){
+    const db=await openAssetDB();
+    return new Promise((resolve,reject)=>{
+      const summary={count:0,bytes:0,unknown:0,truncated:false};
+      try{
+        const tx=db.transaction(ASSET_DB.store,"readonly"),req=tx.objectStore(ASSET_DB.store).openCursor();
+        req.onsuccess=()=>{
+          const cursor=req.result;if(!cursor)return;
+          if(summary.count>=4096){summary.truncated=true;return;}
+          summary.count++;
+          if(cursor.value instanceof Blob)summary.bytes+=cursor.value.size;
+          else summary.unknown++;
+          cursor.continue();
+        };
+        tx.oncomplete=()=>{db.close();resolve(summary);};
+        tx.onabort=()=>{db.close();reject(tx.error||Error("Media capacity scan aborted."));};
+      }catch(error){db.close();reject(error);}
+    });
+  }
+  async function getStorageCapacity(){
+    const result={origin:null,persistent:null,local:null,media:null};
+    try{
+      const estimate=await navigator.storage?.estimate?.();
+      if(Number.isFinite(estimate?.usage)&&estimate.usage>=0&&Number.isFinite(estimate?.quota)&&estimate.quota>0){
+        result.origin={usage:estimate.usage,quota:estimate.quota,available:Math.max(0,estimate.quota-estimate.usage)};
+      }
+    }catch(_){}
+    try{
+      const persisted=await navigator.storage?.persisted?.();
+      if(typeof persisted==="boolean")result.persistent=persisted;
+    }catch(_){}
+    try{
+      const scope=scopedKey(""),local={keys:0,codeUnits:0,primary:0,history:0};
+      for(let i=0;i<localStorage.length;i++){
+        const key=localStorage.key(i);if(!key?.startsWith(scope))continue;
+        const value=localStorage.getItem(key);if(value===null)continue;
+        local.keys++;local.codeUnits+=key.length+value.length;
+        if(key===STORAGE_KEY)local.primary=value.length;
+        if(key===scopedKey("operator.history.v1"))local.history=value.length;
+      }
+      result.local=local;
+    }catch(_){}
+    try{result.media=await getAssetStorageSummary();}catch(_){}
+    return result;
+  }
+
+  function deleteAsset(assetId, session = getOperatorSession(), canDelete){
+    return writeAsset(assetId, null, true, session, canDelete);
+  }
+
+
+  // Phase 3E v1 portable show archive. Adapted from the tested standalone
+  // codec/coordinator; no storage writes in codec and no new runtime dependency.
+  function createShowArchiveCodec({mediaReferences, prepareImportedState}) {
+    const MAGIC = "OMJNA001", HEADER_BYTES = 44;
+    const LIMITS = Object.freeze({manifest:2*1024*1024,state:1024*1024,asset:48*1024*1024,media:128*1024*1024,count:256,depth:48,nodes:100000});
+    const encoder = new TextEncoder(), decoder = new TextDecoder("utf-8",{fatal:true});
+    const own = (obj,key)=>Object.prototype.hasOwnProperty.call(obj,key);
+    const assert = (condition,message)=>{if(!condition)throw new Error(message);};
+    const maxArchive = HEADER_BYTES + LIMITS.manifest + LIMITS.media;
+    const idOK = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(id) && !["constructor","prototype","__proto__"].includes(id);
+    const mimeOK = type => typeof type === "string" && /^(image|video)\/[a-z0-9][a-z0-9.+-]{0,79}$/.test(type);
+    const hex = bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+    async function digest(blob){
+      assert(globalThis.crypto?.subtle,"Archive integrity requires a secure browser context.");
+      return new Uint8Array(await crypto.subtle.digest("SHA-256",await blob.arrayBuffer()));
+    }
+    function validateJSON(value){
+      const work=[[value,0]];let nodes=0;
+      while(work.length){
+        const [v,depth]=work.pop();
+        assert(++nodes<=LIMITS.nodes&&depth<=LIMITS.depth,"Archive JSON complexity limit exceeded.");
+        if(v&&typeof v==="object"){
+          for(const [key,child] of Object.entries(v)){
+            assert(!["__proto__","prototype","constructor"].includes(key),"Unsafe archive object key.");
+            work.push([child,depth+1]);
+          }
+        }else assert(v===null||typeof v==="string"||typeof v==="boolean"||(typeof v==="number"&&Number.isFinite(v)),"Unsupported archive JSON value.");
+      }
+    }
+    function stateForArchive(value){
+      validateJSON(value);
+      const text=JSON.stringify(value);
+      assert(encoder.encode(text).length<=LIMITS.state,"Show snapshot exceeds archive state limit.");
+      const state=prepareImportedState(JSON.parse(text));
+      validateJSON(state);
+      assert(encoder.encode(JSON.stringify(state)).length<=LIMITS.state,"Normalized show exceeds archive state limit.");
+      return state;
+    }
+    function requiredMedia(state){
+      const refs=mediaReferences(state),ids=new Map();
+      const optionalId=(value,label)=>assert(value==null||value===""||idOK(value),"Invalid "+label+" asset ID.");
+      for(const slot of state.queue||[]){
+        optionalId(slot?.media?.imageAssetId,"performer");
+        if(String(slot?.ad?.source||slot?.ad?.sourceMode||"").toLowerCase()==="upload")
+          assert(idOK(slot.ad.assetId),"Uploaded ad has no valid asset ID.");
+      }
+      optionalId(state.viewerPrefs?.sponsorBug?.uploadAssetId,"sponsor");
+      for(const ref of refs){
+        assert(idOK(ref.id),"Invalid local media ID.");
+        const group=ids.get(ref.id)||[];group.push(ref);ids.set(ref.id,group);
+      }
+      assert(ids.size<=LIMITS.count,"Too many local assets for one archive.");
+      return ids;
+    }
+    function validateType(type,refs){
+      assert(mimeOK(type),"Unsupported local media type.");
+      for(const ref of refs)assert(type.startsWith(ref.kind==="video-ad"?"video/":"image/"),"Media type conflicts with show reference.");
+    }
+    async function encode(snapshot,getAsset,check=()=>{}){
+      check();const createdAt=new Date().toISOString(),state=stateForArchive(snapshot),refs=requiredMedia(state);
+      const entries=[],payloads=[];let total=0;
+      for(const [id,uses] of refs){
+        const blob=await getAsset(id);check();
+        assert(blob instanceof Blob&&blob.size>0,"Missing or empty local media: "+id);
+        validateType(blob.type,uses);
+        assert(blob.size<=LIMITS.asset&&(total+=blob.size)<=LIMITS.media,"Archive media size limit exceeded.");
+        entries.push({id,mime:blob.type,bytes:blob.size,sha256:hex(await digest(blob))});check();payloads.push(blob);
+      }
+      const manifest={format:"omjn-show",version:1,createdAt,state,assets:entries};
+      const json=encoder.encode(JSON.stringify(manifest));
+      assert(json.length<=LIMITS.manifest,"Archive manifest exceeds size limit.");
+      const header=new Uint8Array(HEADER_BYTES);header.set(encoder.encode(MAGIC));
+      new DataView(header.buffer).setUint32(8,json.length,false);
+      header.set(await digest(new Blob([json])),12);check();
+      return new Blob([header,json,...payloads],{type:"application/octet-stream"});
+    }
+    async function decode(file,check=()=>{}){
+      check();assert(file instanceof Blob&&file.size>=HEADER_BYTES&&file.size<=maxArchive,"Archive size is invalid.");
+      const head=new Uint8Array(await file.slice(0,HEADER_BYTES).arrayBuffer());check();
+      assert(decoder.decode(head.slice(0,8))===MAGIC,"Unsupported archive header.");
+      const size=new DataView(head.buffer).getUint32(8,false);
+      assert(size>0&&size<=LIMITS.manifest&&HEADER_BYTES+size<=file.size,"Invalid manifest length.");
+      const manifestBlob=file.slice(HEADER_BYTES,HEADER_BYTES+size);
+      assert(hex(await digest(manifestBlob))===hex(head.slice(12)),"Manifest SHA-256 mismatch.");check();
+      const manifest=JSON.parse(decoder.decode(await manifestBlob.arrayBuffer()));check();validateJSON(manifest);
+      assert(manifest&&manifest.format==="omjn-show"&&manifest.version===1,"Unsupported archive version.");
+      assert(typeof manifest.createdAt==="string"&&Number.isFinite(Date.parse(manifest.createdAt)),"Invalid archive creation date.");
+      assert(Array.isArray(manifest.assets)&&manifest.assets.length<=LIMITS.count,"Invalid asset manifest.");
+      const state=stateForArchive(manifest.state),refs=requiredMedia(state),entries=new Map();
+      let offset=HEADER_BYTES+size,total=0;
+      for(const item of manifest.assets){
+        assert(item&&idOK(item.id)&&refs.has(item.id)&&!entries.has(item.id),"Duplicate, unexpected or invalid asset ID.");
+        validateType(item.mime,refs.get(item.id));
+        assert(Number.isSafeInteger(item.bytes)&&item.bytes>0&&item.bytes<=LIMITS.asset&&(total+=item.bytes)<=LIMITS.media,"Invalid asset size.");
+        assert(typeof item.sha256==="string"&&/^[a-f0-9]{64}$/.test(item.sha256),"Invalid asset digest.");
+        assert(offset+item.bytes<=file.size,"Archive payload is truncated.");
+        const blob=file.slice(offset,offset+item.bytes,item.mime);offset+=item.bytes;
+        assert(hex(await digest(blob))===item.sha256,"Asset SHA-256 mismatch: "+item.id);check();
+        entries.set(item.id,blob);
+      }
+      assert(offset===file.size&&entries.size===refs.size,"Archive has missing or trailing payloads.");
+      check();return {state,entries,createdAt:manifest.createdAt};
+    }
+    function remap(decoded,newId){
+      const state=JSON.parse(JSON.stringify(decoded.state)),refs=requiredMedia(state),entries=[],index=Object.create(null),assigned=new Set();
+      for(const [oldId,uses] of refs){
+        const id=newId();assert(idOK(id)&&!assigned.has(id),"Invalid or duplicate replacement ID.");assigned.add(id);
+        const blob=decoded.entries.get(oldId);assert(blob instanceof Blob,"Missing validated payload.");
+        for(const ref of uses)ref.container[ref.key]=id;
+        index[id]={...(own(state.assetsIndex||{},oldId)?state.assetsIndex[oldId]:{}),mime:blob.type,bytes:blob.size};
+        entries.push({id,blob});
+      }
+      state.assetsIndex=index;
+      validateJSON(state);
+      assert(encoder.encode(JSON.stringify(state)).length<=LIMITS.state,"Remapped show exceeds archive state limit.");
+      return {state,entries};
+    }
+    return Object.freeze({encode,decode,remap,limits:LIMITS});
+  }
+  const showArchiveCodec=createShowArchiveCodec({mediaReferences,prepareImportedState});
+
+  // Match existing pause semantics; capture elapsed at the exporting machine,
+  // and never allow transfer time to accrue. Ads always restore queued.
+  function freezeArchiveShow(state){
+    const snapshot=JSON.parse(JSON.stringify(state));
+    const current=snapshot.queue?.find(slot=>slot.id===snapshot.currentSlotId);
+    if(!snapshot.timer||typeof snapshot.timer!=="object")throw Error("Invalid archive timer.");
+    const liveish=snapshot.phase==="LIVE"||snapshot.phase==="PAUSED";
+    if(liveish&&!current)throw Error("Archive current slot is missing.");
+    if(liveish&&current&&isAdSlotType(current.slotTypeId)){
+      current.status="QUEUED";
+      for(const key of ["actualStartedAt","actualEndedAt","actualDurationMs","actualWallDurationMs","completedAt"])current[key]=null;
+      snapshot.currentSlotId=null;snapshot.phase="SPLASH";
+      snapshot.timer={running:false,startedAt:null,pausedAt:null,elapsedMs:0,baseDurationMs:null};
+      if(snapshot.operatorPrefs)snapshot.operatorPrefs.armedNextSlotId=null;
+    }else if(liveish&&current){
+      const elapsed=snapshot.timer.running?computeTimer(snapshot).elapsedMs:Number(snapshot.timer.elapsedMs||0);
+      if(!Number.isFinite(elapsed)||elapsed<0)throw Error("Invalid captured elapsed time.");
+      snapshot.phase="PAUSED";snapshot.timer.running=false;snapshot.timer.startedAt=null;
+      snapshot.timer.pausedAt=Date.now();snapshot.timer.elapsedMs=elapsed;
+    }else{
+      if(snapshot.currentSlotId!=null||snapshot.timer.running)throw Error("Inconsistent inactive archive state.");
+      snapshot.timer.startedAt=null;snapshot.timer.running=false;
+    }
+    if(snapshot.transitionForecast){
+      snapshot.transitionForecast.pendingStartedAt=null;
+      snapshot.transitionForecast.pendingFromSlotId=null;
+    }
+    return snapshot;
+  }
+  function prepareSafeArchiveRestore(state){
+    if(state.timer?.running)throw Error("Archive contains an unfrozen running timer.");
+    if(state.phase==="LIVE")throw Error("Archive contains an unsafe live state.");
+    if(state.phase==="PAUSED"){
+      const current=state.queue?.find(slot=>slot.id===state.currentSlotId);
+      if(!current||isAdSlotType(current.slotTypeId))throw Error("Archive contains an unsafe paused advertisement.");
+    }
+    if(state.phase==="SPLASH"&&state.currentSlotId!=null)throw Error("Archive contains an inactive current slot.");
+    return state;
+  }
+
+  // Insert-only, one transaction. Never assume ownership of any key if a
+  // collision/abort occurs, and never overwrite an existing local asset.
+  async function stageArchiveAssets(entries,session,revision){
+    const check=()=>{
+      if(!isOperatorSession(session)||getCommittedRevision()!==revision)throw Error("Operator or show changed during archive staging.");
+    };
+    check();
+    const limits=showArchiveCodec.limits,ids=new Set();let bytes=0;
+    if(!Array.isArray(entries)||entries.length>limits.count)throw Error("Invalid staged archive asset count.");
+    for(const entry of entries){
+      if(!entry||typeof entry.id!=="string"||!entry.id||ids.has(entry.id)||!(entry.blob instanceof Blob)||entry.blob.size<=0||entry.blob.size>limits.asset||(bytes+=entry.blob.size)>limits.media)throw Error("Invalid staged archive asset.");
+      ids.add(entry.id);
+    }
+    if(!entries.length)return true;
+    const db=await openAssetDB();
+    try{check();}catch(error){db.close();throw error;}
+    return new Promise((resolve,reject)=>{
+      let tx,stagingError=null,settled=false;
+      const finish=error=>{
+        if(settled)return;settled=true;
+        if(tx)ownerMediaTransactions.delete(tx);
+        db.close();
+        if(error){reject(error);return;}
+        try{check();resolve(true);}catch(stale){reject(stale);}
+      };
+      try{
+        tx=db.transaction(ASSET_DB.store,"readwrite");ownerMediaTransactions.add(tx);
+        tx.oncomplete=()=>finish(stagingError);
+        tx.onabort=()=>finish(stagingError||tx.error||Error("Archive media transaction aborted."));
+        const store=tx.objectStore(ASSET_DB.store);
+        for(const entry of entries)store.add(entry.blob,entry.id);
+      }catch(error){
+        stagingError=error;
+        // Wait for the transaction's terminal event before reporting a
+        // synchronous request failure; no caller may infer partial success.
+        if(tx){try{tx.abort();}catch(_){finish(error);}}
+        else finish(error);
+      }
+    });
+  }
+  async function restoreShowArchive({codec,file,assertCurrent,approve,newId,stageBatch,commit,cleanup,prepareForRestore=s=>s}){
+    assertCurrent();
+    const decoded=await codec.decode(file,assertCurrent);assertCurrent();
+    const confirmed=await approve({createdAt:decoded.createdAt,state:decoded.state,assetCount:decoded.entries.size});assertCurrent();
+    if(!confirmed)return {status:"canceled"};
+    const staged=codec.remap(decoded,newId),state=prepareForRestore(staged.state);assertCurrent();
+    await stageBatch(staged.entries,assertCurrent);
+    const ids=staged.entries.map(e=>e.id);let commitStarted=false;
+    try{
+      assertCurrent();commitStarted=true;
+      const result=commit(state);
+      if(result===true)return {status:"applied",assetCount:ids.length};
+      if(result!==false)throw Error("Archive commit outcome unknown; retain staged media.");
+      commitStarted=false;throw Error("Show save failed; original show retained.");
+    }catch(error){
+      if(!commitStarted){try{assertCurrent();await cleanup(ids);}catch(_){/* safe retention */}}
+      throw error;
+    }
   }
 
   // ---- Image compression (client-side) ----
@@ -1329,73 +2085,216 @@ async function loadBitmapFromFile(f){
     return { blob, meta: { mime: blob?.type || outMime, w, h, bytes, createdAt: now() } };
   }
   // ---- BroadcastChannel pub/sub ----
-  const bc = ("BroadcastChannel" in window) ? new BroadcastChannel(CHANNEL_NAME) : null;
+  let bc = null;
+  try{ if(typeof window.BroadcastChannel === "function") bc = new BroadcastChannel(CHANNEL_NAME); }
+  catch(error){ console.warn("BroadcastChannel unavailable; using storage events:",error); }
 
   let _onState = null;
   let _onCommand = null;
 
-  function deliverCommandMessage(d){
-    try{
-      void handleInternalSiteUpdateCommand(d);
-    }catch(_){}
-    if(d && d.type === "CMD" && typeof _onCommand === "function"){
-      _onCommand(d);
+  // State transport carries notifications, not authority. A delayed event
+  // can only cause a read of the currently persisted canonical snapshot.
+  let observedRaw;
+  let observedLineage = null;
+  let observedRevision = 0;
+  const retiredLineages = new Set();
+  const syncStatus = {status:"initial",revision:0,lineage:null,applied:0,duplicates:0,conflicts:0};
+  function getSyncStatus(){ return {...syncStatus}; }
+  function rememberCanonical(raw,snapshot){
+    const lineage = snapshot.stateLineage || null;
+    if(observedLineage && lineage !== observedLineage){
+      retiredLineages.add(observedLineage);
+      if(retiredLineages.size > 32) retiredLineages.delete(retiredLineages.values().next().value);
     }
+    retiredLineages.delete(lineage);
+    observedRaw = raw;
+    observedLineage = lineage;
+    observedRevision = revisionOf(snapshot);
+    Object.assign(syncStatus,{status:"current",revision:observedRevision,lineage});
+  }
+  function seedObserverCursor(raw,snapshot){
+    // Normal diagnostic reads never advance an existing subscription cursor.
+    if(observedRaw === undefined && !_onState) rememberCanonical(raw,snapshot);
+  }
+  function reconcileState(){
+    if(typeof _onState !== "function" || hasOperatorOwnership()) return false;
+    let raw, snapshot;
+    try{
+      raw = localStorage.getItem(STORAGE_KEY);
+      if(raw === null){ syncStatus.status="missing"; return false; }
+      if(raw === observedRaw){
+        syncStatus.status="current";
+        syncStatus.duplicates++;
+        return false;
+      }
+      snapshot = parseStoredState(raw);
+    }catch(_){ syncStatus.status="unavailable"; return false; }
+    const lineage = snapshot.stateLineage || null;
+    const revision = revisionOf(snapshot);
+    if(observedLineage && (!lineage || retiredLineages.has(lineage) ||
+        (lineage === observedLineage && revision <= observedRevision))){
+      syncStatus.status="conflict";
+      syncStatus.conflicts++;
+      return false;
+    }
+    // Legacy snapshots are accepted before the first versioned lineage.
+    // A fresh recovery lineage may have a lower numeric revision.
+    try{
+      _onState(snapshot);
+      rememberCanonical(raw,snapshot);
+      syncStatus.applied++;
+      return true;
+    }catch(error){
+      syncStatus.status="render-error";
+      console.error("State reconciliation failed:",error);
+      return false;
+    }
+  }
+
+  window.addEventListener("storage",event=>{
+    if(event.key === STORAGE_KEY || event.key === null) reconcileState();
+  });
+  window.addEventListener("pageshow",reconcileState);
+  document.addEventListener("visibilitychange",()=>{
+    if(!document.hidden) reconcileState();
+  });
+  window.addEventListener("focus",reconcileState);
+
+  // The same command ID travels over both transports. Internal site-update
+  // broadcasts remain independent of Operator authority.
+  const ACK_KEY = scopedKey("command.ack.v1");
+  const COMMAND_TTL_MS = 15000;
+  const ACK_TIMEOUT_MS = 5000;
+  const RECEIVED_COMMAND_LIMIT = 256;
+  const internalIds = new Set();
+  const commandResults = new Map();
+  const pendingCommands = new Map();
+  function isSiteCommand(cmd){ return cmd === SITE_UPDATE_COMMAND_CHECK || cmd === SITE_UPDATE_COMMAND_PROMPT; }
+  function isOperatorCommand(cmd){ return cmd === "AD_ENDED" || /^OPERATOR_/.test(cmd); }
+  function sendViaTransports(key,message){
+    let count=0;
+    try{ if(bc){ bc.postMessage(message); count++; } }catch(error){console.warn("Command broadcast unavailable:",error);}
+    try{ localStorage.setItem(key,JSON.stringify(message)); count++; }catch(error){console.warn("Command storage transport unavailable:",error);}
+    return count;
+  }
+  function receiveAck(ack){
+    if(ack?.type !== "ACK" || ack.protocol !== 1 || !["applied","rejected","unknown"].includes(ack.status)) return;
+    const pending = pendingCommands.get(ack.id);
+    if(!pending || ack.cmd !== pending.cmd || ack.owner !== pending.owner) return;
+    pending.finish(ack);
+  }
+  function deliverCommandMessage(d){
+    if(!d || d.type !== "CMD" || typeof d.cmd !== "string") return;
+    const id = typeof d.id === "string" && d.id.length <= 200 && d.id ? d.id : null;
+    if(isSiteCommand(d.cmd)){
+      if(id && internalIds.has(id)) return;
+      if(id){
+        internalIds.add(id);
+        if(internalIds.size>RECEIVED_COMMAND_LIMIT) internalIds.delete(internalIds.values().next().value);
+      }
+      void handleInternalSiteUpdateCommand(d).catch(error=>console.warn("Site update command failed:",error));
+      return;
+    }
+    if(!isOperatorCommand(d.cmd) || !hasOperatorOwnership() ||
+        baselineOwnerSession !== getOperatorSession() || typeof _onCommand !== "function") return;
+    if(d.protocol !== undefined && d.protocol !== 1) return;
+    const modern = d.protocol === 1;
+    // A stale target is never redirected to a newly acquired owner. Legacy
+    // senders are accepted without a target but cannot get modern guarantees.
+    if(modern && (!id || !ownerToken || d.owner !== ownerToken)) return;
+    if(id && commandResults.has(id)){
+      const prior=commandResults.get(id);
+      if(modern && prior?.owner === ownerToken && prior.cmd === d.cmd) sendViaTransports(ACK_KEY,prior);
+      return;
+    }
+    if(modern && (!Number.isFinite(d.at) || now()-d.at>COMMAND_TTL_MS || d.at-now()>COMMAND_TTL_MS)) return;
+    // Fail closed rather than evict a still-live modern receipt and replay a
+    // non-idempotent action. Expired receipts are safe to remove because old
+    // modern messages fail the TTL check. Legacy IDs have only bounded dedup.
+    for(const [key,receipt] of commandResults){
+      if(now()-receipt.receivedAt>2*COMMAND_TTL_MS) commandResults.delete(key);
+    }
+    if(commandResults.size>=RECEIVED_COMMAND_LIMIT){
+      if(modern) sendViaTransports(ACK_KEY,{type:"ACK",protocol:1,id,cmd:d.cmd,owner:ownerToken,status:"rejected",reason:"command capacity reached",revision:committedRevision,lineage:committedLineage});
+      return;
+    }
+    let status="rejected",reason="no applicable change";
+    const before=committedRevision;
+    const attemptsBefore=saveAttemptCount;
+    try{
+      _onCommand(d);
+      if(committedRevision>before){status="applied";reason="committed";}
+      else if(saveAttemptCount!==attemptsBefore && persistence.save==="failed"){reason="state save failed";}
+    }catch(error){
+      if(committedRevision>before){status="applied";reason="committed; UI follow-up failed";}
+      else {status="unknown";reason="command handler error";}
+      console.error("Operator command failed:",error);
+    }
+    const ack={type:"ACK",protocol:1,id,cmd:d.cmd,owner:ownerToken,status,reason,revision:committedRevision,lineage:committedLineage,receivedAt:now()};
+    if(id) commandResults.set(id,ack);
+    if(modern) sendViaTransports(ACK_KEY,ack);
   }
 
   if(bc){
     bc.onmessage = (ev) => {
       const d = ev?.data || {};
-      if(d.type === "STATE" && d.payload && typeof _onState === "function"){
-        _onState(d.payload);
-      }
-      deliverCommandMessage(d);
+      if(d.type === "STATE") reconcileState();
+      else if(d.type === "ACK") receiveAck(d);
+      else deliverCommandMessage(d);
     };
   }
 
   window.addEventListener("storage", (e) => {
-    if(e.key !== COMMAND_KEY || !e.newValue) return;
-    try{ deliverCommandMessage(JSON.parse(e.newValue)); }catch(_){}
+    if(!e.newValue) return;
+    try{
+      if(e.key === COMMAND_KEY) deliverCommandMessage(JSON.parse(e.newValue));
+      else if(e.key === ACK_KEY) receiveAck(JSON.parse(e.newValue));
+    }catch(_){}
   });
 
-  function publish(state){
+  function publish(state, options = {}){
+    const previousSavedAt = state.lastSavedAt;
     try{
       // Stamp save time (used by Operator status banner)
       state.lastSavedAt = now();
-      saveState(state);
-      if(bc) bc.postMessage({ type:"STATE", payload: state });
-      else {
-        // fallback: storage event
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      }
+      saveState(state, options);
     }catch(e){
+      state.lastSavedAt = previousSavedAt;
       console.error("Publish failed:", e);
+      return false;
     }
+    // The successful primary write already delivers the storage fallback.
+    try{ if(bc) bc.postMessage({ type:"STATE", lineage:state.stateLineage, revision:state.stateRevision, payload: state }); }
+    catch(e){ console.error("State broadcast failed:", e); }
+    return true;
   }
 
   function sendCommand(cmd, payload){
-    try{
-      const msg = {
-        type:"CMD",
-        cmd: String(cmd || ""),
-        payload: (payload === undefined ? null : payload),
-        id: uid("cmd"),
-        at: now()
-      };
-      if(bc) bc.postMessage(msg);
-      else localStorage.setItem(COMMAND_KEY, JSON.stringify(msg));
-    }catch(e){
-      console.error("Command send failed:", e);
+    const msg={type:"CMD",cmd:String(cmd||""),payload:payload===undefined?null:payload,id:uid("cmd"),at:now()};
+    if(!isOperatorCommand(msg.cmd)){
+      sendViaTransports(COMMAND_KEY,msg);
+      return Promise.resolve({status:"sent",id:msg.id});
     }
+    msg.protocol=1;
+    try{msg.owner=localStorage.getItem(OWNER_TOKEN_KEY);}catch(_){msg.owner=null;}
+    if(!msg.owner) return Promise.resolve({status:"unknown",id:msg.id,reason:"no active Operator address"});
+    if(pendingCommands.size>=64) return Promise.resolve({status:"rejected",id:msg.id,reason:"too many pending commands"});
+    return new Promise(resolve=>{
+      let timer;
+      const finish=ack=>{
+        clearTimeout(timer);
+        pendingCommands.delete(msg.id);
+        resolve(ack);
+      };
+      pendingCommands.set(msg.id,{cmd:msg.cmd,owner:msg.owner,finish});
+      timer=setTimeout(()=>finish({status:"unknown",id:msg.id,reason:"acknowledgment timed out"}),ACK_TIMEOUT_MS);
+      if(!sendViaTransports(COMMAND_KEY,msg)) finish({status:"unknown",id:msg.id,reason:"transport unavailable"});
+    });
   }
 
   function subscribe(onState){
     _onState = onState;
-    window.addEventListener("storage", (e) => {
-      if(e.key === STORAGE_KEY && e.newValue){
-        try{ onState(JSON.parse(e.newValue)); } catch(_){}
-      }
-    });
+    reconcileState();
   }
 
   function subscribeCommand(onCmd){
@@ -1558,11 +2457,15 @@ async function loadBitmapFromFile(f){
   }
 
   initSiteUpdatePrompt();
+  initTabDiagnostics();
 
 
   return {
     appScope: APP_SCOPE, scopedKey, isAdSlotType, isAllStarJamSlotType, ensureFormA11y,
     uid, defaultState, loadState, saveState, publish, subscribe, sendCommand, subscribeCommand,
+    prepareImportedState, getPersistenceStatus, getSyncStatus, reconcileState,
+    requestOperatorOwnership, releaseOperatorOwnership, hasOperatorOwnership, getOperatorOwnershipStatus,
+    getOperatorSession, isOperatorSession, getCommittedRevision, getCommittedStateIdentity,
     getSlotType, effectiveMinutes, getSlotOriginalScheduledDurationMs, getSlotScheduleAdjustmentMs, getSlotEffectiveScheduledDurationMs, displaySlotTypeLabel, normalizeSlot,
     // House Band
     houseBandInstrumentOptions, houseBandCategories,
@@ -1578,9 +2481,11 @@ async function loadBitmapFromFile(f){
     
 
     computeNextTwo, computeNextThree, computeCurrent, computeTimer,
-    openAssetDB, putAsset, getAsset, deleteAsset, compressImageFile,
+    openAssetDB, putAsset, getAsset, listAssetKeys, deleteAsset, compressImageFile, mediaReferences,
+    showArchiveCodec, freezeArchiveShow, prepareSafeArchiveRestore, stageArchiveAssets, restoreShowArchive, getStorageCapacity,
     formatMMSS, sanitizeText, applyThemeToDocument,
     getSiteVersion, getLatestSiteVersion,
-    getSiteUpdateStatus, checkForSiteUpdateNow, resetSiteUpdateDismissal, promptOpenTabsToRefresh
+    getSiteUpdateStatus, checkForSiteUpdateNow, resetSiteUpdateDismissal, promptOpenTabsToRefresh,
+    getLoadedReleaseSource, getTabDiagnostics, setTabDiagnosticProvider, getRefreshSafety, setRefreshGuard
   };
 })();

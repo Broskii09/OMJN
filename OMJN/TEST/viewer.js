@@ -5,6 +5,11 @@
   OMJN.applyThemeToDocument(document, state);
 
   let adBlobUrl = null;
+  let adRenderGeneration = 0;
+  let adRenderKey = null;
+  let adRetryPending = false;
+  let adDiagnostic="inactive";
+  let sponsorDiagnostic={ok:true,hidden:true,reason:"initial"};
 
   // ---- Element refs ----
   const el = {
@@ -440,6 +445,7 @@
   let currentSponsorObjectUrl = null;
   let lastSponsorKey = null;
   let sponsorLoadToken = 0;
+  let cancelSponsorProbe=null;
 
   // Crowd prompts runtime (local auto-hide)
   let crowdVisible = false;
@@ -1225,19 +1231,25 @@
   }
 
   function writeSponsorStatus(payload) {
+    sponsorDiagnostic={...payload};
     try {
       const obj = Object.assign({ at: Date.now() }, payload || {});
       localStorage.setItem(SPONSOR_VIEWER_STATUS_KEY, JSON.stringify(obj));
     } catch (_) {}
   }
 
+  function invalidateSponsorProbe(){
+    ++sponsorLoadToken;
+    if(cancelSponsorProbe){cancelSponsorProbe();cancelSponsorProbe=null;}
+  }
   function hideSponsor(reason) {
+    invalidateSponsorProbe();
     if (el.sponsorLayer) el.sponsorLayer.style.display = "none";
     if (currentSponsorObjectUrl) {
       try { URL.revokeObjectURL(currentSponsorObjectUrl); } catch (_) {}
       currentSponsorObjectUrl = null;
     }
-    if (el.sponsorImg) el.sponsorImg.src = "";
+    if (el.sponsorImg){el.sponsorImg.onload=null;el.sponsorImg.onerror=null;el.sponsorImg.removeAttribute("src");}
     writeSponsorStatus({ ok: true, hidden: true, reason: reason || "hidden" });
   }
 
@@ -1265,6 +1277,7 @@
 
     // Hide sponsor bug during Crowd Prompts slides (clean interstitial)
     if (crowdVisible) {
+      lastSponsorKey=null;
       hideSponsor("crowd-prompts");
       return;
     }
@@ -1294,6 +1307,8 @@
     });
     if (key === lastSponsorKey) return;
     lastSponsorKey = key;
+    invalidateSponsorProbe();
+    const tok=sponsorLoadToken;
 
     const shouldShow = !!cfg.enabled && !isAdSlot(currentLiveSlot()) && (!cfg.showLiveOnly || state.phase === "LIVE" || state.phase === "PAUSED");
     if (!shouldShow) {
@@ -1349,6 +1364,9 @@
     el.sponsorBug.style.setProperty("--sponsorCap", sponsorCapPx + "px");
     el.sponsorBug.style.opacity = String(opacity);
 
+    // Do not show superseded content while replacement media is pending.
+    el.sponsorLayer.style.display="none";
+    writeSponsorStatus({ok:false,hidden:true,reason:"loading"});
     const prefer = cfg.sourceType === "url" ? ["url", "upload"] : ["upload", "url"];
 
     let used = null;
@@ -1356,6 +1374,7 @@
     for (const m of prefer) {
       if (m === "upload" && cfg.uploadAssetId) {
         try { blob = await OMJN.getAsset(cfg.uploadAssetId); } catch (_) { blob = null; }
+        if(tok!==sponsorLoadToken)return;
         if (blob) {
           used = "upload";
           break;
@@ -1373,39 +1392,29 @@
       return;
     }
 
-    if (used !== "upload" && currentSponsorObjectUrl) {
-      try { URL.revokeObjectURL(currentSponsorObjectUrl); } catch (_) {}
-      currentSponsorObjectUrl = null;
-    }
-
-    if (used === "upload") {
-      if (currentSponsorObjectUrl) {
-        try { URL.revokeObjectURL(currentSponsorObjectUrl); } catch (_) {}
-      }
-      currentSponsorObjectUrl = URL.createObjectURL(blob);
-      el.sponsorImg.onload = null;
-      el.sponsorImg.onerror = null;
-      el.sponsorImg.src = currentSponsorObjectUrl;
-      el.sponsorLayer.style.display = "block";
-      writeSponsorStatus({ ok: true, hidden: false, source: "upload" });
-      return;
-    }
-
-    const tok = ++sponsorLoadToken;
-    const loaded = await new Promise((resolve) => {
-      el.sponsorImg.onload = () => resolve(true);
-      el.sponsorImg.onerror = () => resolve(false);
-      el.sponsorImg.src = url;
+    if(tok!==sponsorLoadToken)return;
+    if(currentSponsorObjectUrl){try{URL.revokeObjectURL(currentSponsorObjectUrl);}catch(_){}currentSponsorObjectUrl=null;}
+    // Separate probes own their events; a stale image event cannot resolve
+    // the current DOM image handler. Cancellation also settles old promises.
+    const candidate=used==="upload"?URL.createObjectURL(blob):url;
+    const loaded=await new Promise(resolve=>{
+      const probe=new Image();let finished=false,timer;
+      const finish=ok=>{if(finished)return;finished=true;clearTimeout(timer);probe.onload=null;probe.onerror=null;if(!ok)probe.removeAttribute("src");resolve(ok);};
+      cancelSponsorProbe=()=>finish(false);
+      probe.onload=()=>finish(true);probe.onerror=()=>finish(false);
+      timer=setTimeout(()=>finish(false),10000);probe.src=candidate;
     });
-    if (tok !== sponsorLoadToken) return;
-
-    if (loaded) {
-      el.sponsorLayer.style.display = "block";
-      writeSponsorStatus({ ok: true, hidden: false, source: "url" });
-    } else {
-      el.sponsorLayer.style.display = "none";
-      el.sponsorImg.src = "";
-      writeSponsorStatus({ ok: false, hidden: true, source: "url", error: "bad-url" });
+    if(tok!==sponsorLoadToken){if(used==="upload")URL.revokeObjectURL(candidate);return;}
+    cancelSponsorProbe=null;
+    if(loaded){
+      if(used==="upload")currentSponsorObjectUrl=candidate;
+      el.sponsorImg.onload=null;el.sponsorImg.onerror=null;el.sponsorImg.src=candidate;
+      el.sponsorLayer.style.display="block";
+      writeSponsorStatus({ok:true,hidden:false,source:used});
+    }else{
+      if(used==="upload")URL.revokeObjectURL(candidate);
+      el.sponsorLayer.style.display="none";el.sponsorImg.removeAttribute("src");
+      writeSponsorStatus({ok:false,hidden:true,source:used,error:used==="upload"?"decode-failed":"bad-url"});
     }
   }
 
@@ -1925,102 +1934,93 @@
   // ---- Main render (state-driven) ----
   
   // ---- Ads (Graphic + Video) ----
-  async function setAdVisible(on){
+  // Invalidate old reads and callbacks before changing the visible ad.
+  // Revoke only the URL belonging to the superseded render.
+  function clearAdMedia(){
+    ++adRenderGeneration;
+    adRenderKey = null;
+    adRetryPending = false;
+    adDiagnostic="inactive";
+    if(el.adFail) el.adFail.style.display = "none";
+    if(el.adImg){
+      el.adImg.onload = null; el.adImg.onerror = null;
+      el.adImg.style.display = "none"; el.adImg.removeAttribute("src");
+    }
+    if(el.adVideo){
+      const hadSource=el.adVideo.hasAttribute("src");
+      el.adVideo.onended = null; el.adVideo.onerror = null; el.adVideo.onplaying=null;
+      try{ el.adVideo.pause(); }catch(_){}
+      el.adVideo.style.display = "none";
+      el.adVideo.removeAttribute("src");
+      el.adVideo.loop = false; el.adVideo.muted = true;
+      if(hadSource){try{ el.adVideo.load(); }catch(_){}}
+    }
+    if(adBlobUrl){try{URL.revokeObjectURL(adBlobUrl);}catch(_){}adBlobUrl=null;}
+  }
+
+  function setAdVisible(on){
     if(!el.adLayer) return;
     el.adLayer.style.display = on ? "" : "none";
     el.root?.classList.toggle("isAd", !!on);
-
-    if(!on){
-      if(el.adFail) el.adFail.style.display = "none";
-
-      if(el.adImg){
-        el.adImg.style.display = "none";
-        el.adImg.removeAttribute("src");
-      }
-      if(el.adVideo){
-        try{ el.adVideo.pause(); }catch(_){}
-        el.adVideo.style.display = "none";
-        el.adVideo.removeAttribute("src");
-        el.adVideo.loop = false;
-        el.adVideo.muted = true;
-        el.adVideo.onended = null;
-      }
-
-      if(adBlobUrl){
-        try{ URL.revokeObjectURL(adBlobUrl); }catch(_){}
-        adBlobUrl = null;
-      }
-    }
+    if(!on && (adRenderKey !== null || adBlobUrl || el.adVideo?.hasAttribute("src") || el.adImg?.hasAttribute("src"))) clearAdMedia();
+    else if(!on && el.adFail) el.adFail.style.display="none";
   }
 
   async function renderAdSlot(slot){
     const ad = slot?.ad || {};
     const kind = (String(ad.kind || "").toLowerCase() === "video" || String(slot?.slotTypeId || "") === "ad_video") ? "video" : "graphic";
     const source = String(ad.source || ad.sourceMode || "").toLowerCase();
-    let src = "";
+    const url=String(ad.url||"").trim(), assetId=ad.assetId||null;
+    const key=JSON.stringify([slot?.id,kind,source,assetId,url,ad.audioOn===true]);
+    // A canonical revision may update the queue or settings without touching
+    // the active ad. Do not restart an in-flight read or playing video.
+    if(key===adRenderKey&&!adRetryPending)return;
+    clearAdMedia();adRenderKey=key;adDiagnostic="loading";
+    const generation=adRenderGeneration;
+    const current=()=>generation===adRenderGeneration&&key===adRenderKey;
+    const fail=()=>{
+      if(!current())return;
+      // Retain retry-on-next-state-update behavior for an actual load failure.
+      // A failed play/load is not a superseded generation. Keep current
+      // callbacks valid until an actual transition/retry invalidates them.
+      adRetryPending=true;adDiagnostic="error";
+      if(el.adFail)el.adFail.style.display="";
+    };
+    let src="";
+    if(source==="upload"&&assetId){
+      let blob=null;
+      try{blob=await OMJN.getAsset(assetId);}catch(_){}
+      if(!current())return;
+      if(blob){adBlobUrl=URL.createObjectURL(blob);src=adBlobUrl;}
+    }else src=url;
+    if(!current())return;
+    if(!src){fail();return;}
+    if(el.adFail)el.adFail.style.display="none";
 
-    if(source === "upload" && ad.assetId){
+    if(kind==="video"&&el.adVideo){
+      el.adVideo.style.display="";
+      el.adVideo.loop=false;
+      el.adVideo.muted=!(ad.audioOn===true);
+      el.adVideo.onerror=fail;
+      el.adVideo.onplaying=()=>{if(current())adDiagnostic="playing";};
+      el.adVideo.onended=()=>{
+        if(!current())return;
+        adDiagnostic="ended";
+        try{OMJN.sendCommand?.("AD_ENDED",{slotId:slot?.id||null});}catch(_){}
+      };
+      el.adVideo.src=src;
+      try{el.adVideo.load();}catch(_){}
       try{
-        const blob = await OMJN.getAsset(ad.assetId);
-        if(blob){
-          if(adBlobUrl){
-            try{ URL.revokeObjectURL(adBlobUrl); }catch(_){}
-            adBlobUrl = null;
-          }
-          adBlobUrl = URL.createObjectURL(blob);
-          src = adBlobUrl;
-        }
-      }catch(_){ /* ignore */ }
-    } else {
-      src = String(ad.url || "").trim();
-    }
-
-    if(!src){
-      if(el.adFail) el.adFail.style.display = "";
+        const p=el.adVideo.play?.();
+        if(p&&typeof p.catch==="function")p.catch(fail);
+      }catch(_){fail();}
       return;
     }
-    if(el.adFail) el.adFail.style.display = "none";
-
-    // Video
-    if(kind === "video" && el.adVideo){
-      if(el.adImg){
-        el.adImg.style.display = "none";
-        el.adImg.removeAttribute("src");
-      }
-
-      el.adVideo.style.display = "";
-      el.adVideo.loop = false;
-      el.adVideo.muted = !(ad.audioOn === true);
-      el.adVideo.onerror = () => { if(el.adFail) el.adFail.style.display = ""; };
-      el.adVideo.onended = () => {
-        try{ OMJN.sendCommand?.("AD_ENDED", { slotId: slot?.id || null }); }catch(_){ }
-      };
-      el.adVideo.src = src;
-      try{ el.adVideo.load(); }catch(_){}
-      const p = el.adVideo.play?.();
-      if(p && typeof p.catch === "function") p.catch(() => {});
-      return;
-    }
-
-    // Image
-    if(el.adVideo){
-      try{ el.adVideo.pause(); }catch(_){}
-      el.adVideo.style.display = "none";
-      el.adVideo.removeAttribute("src");
-    }
-
-    if(!el.adImg) return;
-    el.adImg.style.display = "";
-
-    await new Promise((resolve) => {
-      if(!el.adImg) return resolve();
-      el.adImg.onerror = () => {
-        if(el.adFail) el.adFail.style.display = "";
-        resolve();
-      };
-      el.adImg.onload = () => resolve();
-      el.adImg.src = src;
-    });
+    if(!el.adImg)return;
+    el.adImg.style.display="";
+    el.adImg.onerror=fail;
+    el.adImg.onload=()=>{if(current())adDiagnostic="ready";};
+    el.adImg.src=src;
   }
 
 function renderStateDriven() {
@@ -2196,6 +2196,13 @@ function renderStateDriven() {
   });
 
   renderStateDriven();
+
+  OMJN.setTabDiagnosticProvider(()=>({
+    renderedRevision:Number.isSafeInteger(state.stateRevision)?state.stateRevision:0,
+    renderedLineage:state.stateLineage||null,phase:state.phase,slotId:state.currentSlotId||null,
+    transition:!!(transitionCtx?.active&&!transitionCtx.cutDone),sync:OMJN.getSyncStatus().status,
+    ad:adDiagnostic,sponsor:sponsorDiagnostic,performerImageReady:!!(el.mediaImg?.naturalWidth&&el.mediaImg.style.display!=="none")
+  }));
 
   // Cheap live timer updates
   setInterval(updateTimerAndCues, 120);
