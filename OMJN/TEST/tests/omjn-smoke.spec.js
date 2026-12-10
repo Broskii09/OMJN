@@ -863,6 +863,79 @@ test.describe("OMJN Phase 3B ownership lifecycle and consistency",()=>{
     await expect(page.locator("#statusBanner")).not.toContainText("Saved undo history does not match");
   });
 
+  async function sponsorImage(page){
+    await page.locator("#btnSettings").click();
+    await page.locator('.settingsTabBtn[data-tab="viewer"]').click();
+    return Buffer.from(await page.evaluate(()=>{
+      const canvas=document.createElement("canvas");
+      canvas.width=4;canvas.height=4;
+      const ctx=canvas.getContext("2d");
+      ctx.fillStyle="#00c2ff";ctx.fillRect(0,0,4,4);
+      return canvas.toDataURL("image/png").split(",")[1];
+    }),"base64");
+  }
+
+  test("delayed media compression cannot attach an image after ownership changes",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Keep Media Session");
+    const before=await snapshot(page);
+    const png=await sponsorImage(page);
+    await page.evaluate(()=>{
+      const compress=OMJN.compressImageFile;
+      OMJN.compressImageFile=async (...args)=>{
+        const result=await compress(...args);
+        return new Promise(resolve=>{window.__finishMedia=()=>resolve(result);});
+      };
+    });
+    let message="";
+    page.on("dialog",async d=>{message=d.message();await d.accept();});
+    await page.locator("#setSponsorUploadFile").setInputFiles({name:"stale.png",mimeType:"image/png",buffer:png});
+    await expect.poll(()=>page.evaluate(()=>typeof window.__finishMedia)).toBe("function");
+    await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent("pagehide",{persisted:true})));
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    await page.locator("#btnAcquireOperator").click();
+    await active(page);
+    await page.evaluate(()=>window.__finishMedia());
+    await expect.poll(()=>message).toContain("Operator control changed");
+    expect(await snapshot(page)).toEqual(before);
+  });
+
+  test("staged upload whose primary commit fails is cleaned up without replacing prior media",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Staged Blob Rollback");
+    const png=await sponsorImage(page);
+    await page.locator("#setSponsorUploadFile").setInputFiles({name:"prior.png",mimeType:"image/png",buffer:png});
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().viewerPrefs.sponsorBug.uploadAssetId)).toBeTruthy();
+    const prior=await page.evaluate(()=>OMJN.loadState().viewerPrefs.sponsorBug.uploadAssetId);
+    const before=await snapshot(page);
+    await page.evaluate(primary=>{
+      const put=OMJN.putAsset;
+      OMJN.putAsset=async (...args)=>{
+        await put(...args);
+        window.__stagedAssetId=args[0];
+        return true;
+      };
+      const original=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){
+        if(k===primary)throw new DOMException("Simulated primary write failure","QuotaExceededError");
+        return original.call(this,k,v);
+      };
+    },primary);
+    let message="";
+    page.on("dialog",async d=>{message=d.message();await d.accept();});
+    await page.locator("#setSponsorUploadFile").setInputFiles({name:"new.png",mimeType:"image/png",buffer:png});
+    await expect.poll(()=>message).toContain("Sponsor image was not saved");
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    const id=await page.evaluate(()=>window.__stagedAssetId);
+    expect(id).toBeTruthy();
+    expect(id).not.toBe(prior);
+    await expect.poll(()=>page.evaluate(async id=>!!(await OMJN.getAsset(id)),id)).toBe(false);
+    expect(await page.evaluate(async id=>!!(await OMJN.getAsset(id)),prior)).toBe(true);
+    expect(await snapshot(page)).toEqual(before);
+  });
+
   test("failed inline edit retains draft and does not falsely report successful save",async ({page})=>{
     await page.goto("operator.html");
     await active(page);
