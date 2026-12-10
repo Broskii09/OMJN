@@ -963,3 +963,89 @@ test.describe("OMJN Phase 3B ownership lifecycle and consistency",()=>{
     await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
   });
 });
+
+test.describe("OMJN Phase 3B transaction UI closeout",()=>{
+  const primary="omjn.test.showState.v1";
+  const history="omjn.test.operator.history.v1";
+  async function baseline(page){
+    await page.goto("operator.html");
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    await addPerformerFromFirstOpenSlot(page,"UI rollback baseline");
+  }
+  async function persisted(page){
+    return page.evaluate(({primary,history})=>[localStorage.getItem(primary),localStorage.getItem(history)],{primary,history});
+  }
+  async function fail(page){
+    await page.evaluate(key=>{
+      window.__uiSetItem=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){
+        if(k===key)throw new DOMException("Simulated write failure","QuotaExceededError");
+        return window.__uiSetItem.call(this,k,v);
+      };
+    },primary);
+  }
+  async function restore(page){
+    await page.evaluate(()=>{Storage.prototype.setItem=window.__uiSetItem;});
+  }
+
+  test("failed blank-slot deletion preserves row and never offers undo for an uncommitted deletion",async({page})=>{
+    await baseline(page);
+    const before=await persisted(page);
+    const row=page.locator('.paperSlotEmpty[data-paper-slot="3"]');
+    await expect(row).toBeVisible();
+    await fail(page);
+    page.once("dialog",d=>d.accept());
+    await row.locator(".qActionDeleteBlank").click();
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    await expect(row).toBeVisible();
+    await expect(page.locator("#queueUndoNotice")).toBeHidden();
+    expect(await persisted(page)).toEqual(before);
+    await restore(page);
+    page.once("dialog",d=>d.accept());
+    await row.locator(".qActionDeleteBlank").click();
+    await expect(row).toHaveCount(0);
+    await expect(page.locator("#queueUndoNotice")).toBeVisible();
+    await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
+  });
+
+  test("failed House Band addition retains name and tags for retry",async({page})=>{
+    await baseline(page);
+    await page.locator("#tabBtnHouseBand").click();
+    await page.locator("#hbAddName").fill("Retry Band Member");
+    await page.locator("#hbAddTags").fill("jazz, harmony");
+    const before=await persisted(page);
+    await fail(page);
+    await page.locator("#btnAddHBQ").click();
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    await expect(page.locator("#hbAddName")).toHaveValue("Retry Band Member");
+    await expect(page.locator("#hbAddTags")).toHaveValue("jazz, harmony");
+    expect(await persisted(page)).toEqual(before);
+    await restore(page);
+    await page.locator("#btnAddHBQ").click();
+    await expect(page.locator("#hbAddName")).toHaveValue("");
+    await expect(page.locator("#hbAddTags")).toHaveValue("");
+    await expect(page.locator("#tabHouseBand")).toContainText("Retry Band Member");
+    await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
+  });
+
+  test("failed legacy quick-add retains all form values and successful retry commits once",async({page})=>{
+    await baseline(page);
+    // The legacy form is deliberately hidden in the current UI. Exercise its
+    // retained handler directly without unhiding or changing the production UI.
+    const before=await persisted(page);
+    await fail(page);
+    await page.evaluate(()=>{
+      document.getElementById("addName").value="Legacy Retry";
+      document.getElementById("addType").value="musician";
+      document.getElementById("btnAdd").click();
+    });
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    await expect(page.locator("#addName")).toHaveValue("Legacy Retry");
+    await expect(page.locator("#addType")).toHaveValue("musician");
+    expect(await persisted(page)).toEqual(before);
+    await restore(page);
+    await page.evaluate(()=>document.getElementById("btnAdd").click());
+    await expect(page.locator("#addName")).toHaveValue("");
+    expect(await page.evaluate(()=>OMJN.loadState().queue.filter(s=>s.displayName==="Legacy Retry").length)).toBe(1);
+  });
+});
