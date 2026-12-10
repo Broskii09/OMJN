@@ -519,6 +519,8 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
   const STATE_BACKUP_MAX_CHARS = 256 * 1024;
   const persistence = { load:"initial", save:"idle", backup:"idle", invalidPreserved:false };
   let invalidPrimaryRaw = null;
+  // Cache only a validated primary string, never a default or recovered copy.
+  let lastValidatedPrimaryRaw;
 
   function getPersistenceStatus(){
     return { ...persistence };
@@ -530,6 +532,11 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
 
   function assertSnapshotShape(s, requireQueue=false){
     if(!isRecord(s)) throw new Error("Show state must be a JSON object.");
+    if(s.version != null && s.version !== 1 && s.version !== "1"){
+      const error = new Error("Unsupported show state version.");
+      error.code = "UNSUPPORTED_STATE_VERSION";
+      throw error;
+    }
     if((requireQueue || s.queue !== undefined) && !Array.isArray(s.queue)){
       throw new Error("Show state queue must be an array.");
     }
@@ -541,6 +548,16 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
     }
     for(const key of ["operatorPrefs","viewerPrefs","timer","settings","assetsIndex","transitionForecast","splash"]){
       if(s[key] != null && !isRecord(s[key])) throw new Error("Invalid show state field: " + key);
+    }
+    // Reject nested scalar/array containers that legacy migration would treat
+    // as mutable objects. Missing containers remain supported for old v1 saves.
+    const nestedRecords = [
+      s.viewerPrefs?.sponsorBug, s.viewerPrefs?.crowdPrompts,
+      s.settings?.theme, s.settings?.theme?.vars, s.settings?.theme?.viewerCard,
+      s.settings?.viewerCues, s.houseBandQueues
+    ];
+    if(nestedRecords.some(value => value != null && !isRecord(value))){
+      throw new Error("Invalid nested show state field.");
     }
     if(s.slotTypes != null && (!Array.isArray(s.slotTypes) || s.slotTypes.some(type => !isRecord(type)))){
       throw new Error("Invalid show slot types.");
@@ -797,32 +814,36 @@ if(!s.history) s.history = { undo:[], redo:[] };
     try{
       raw = localStorage.getItem(STORAGE_KEY);
       // Preserve the historical production-only legacy migration.
-      if(!raw && APP_SCOPE === "prod"){
+      if(raw === null && APP_SCOPE === "prod"){
         const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
         if(legacy){
           const migrated = parseStoredState(legacy);
           try{
             localStorage.setItem(STORAGE_KEY, legacy);
             localStorage.removeItem(LEGACY_STORAGE_KEY);
+            lastValidatedPrimaryRaw = legacy;
           }catch(_){}
           persistence.load = "ok";
           return migrated;
         }
       }
-      if(raw === null || raw === ""){
+      if(raw === null){
+        lastValidatedPrimaryRaw = null;
         if(persistence.load === "initial") persistence.load = "empty";
         return defaultState();
       }
       const state = parseStoredState(raw);
+      lastValidatedPrimaryRaw = raw;
       if(persistence.load === "initial" || persistence.load === "empty") persistence.load = "ok";
       return state;
     }catch(error){
-      if(typeof raw === "string" && raw.length){
+      if(typeof raw === "string"){
         invalidPrimaryRaw = raw;
         persistence.invalidPreserved = preserveInvalidPrimary(raw);
       }
       // The optional mirror may be older than the primary if its last write failed.
-      if(typeof raw === "string" && raw.length){
+      // An unknown future version is not corruption to repair by downgrading.
+      if(typeof raw === "string" && error.code !== "UNSUPPORTED_STATE_VERSION"){
         try{
           const backup = localStorage.getItem(STATE_BACKUP_KEY);
           if(backup){
@@ -845,15 +866,32 @@ if(!s.history) s.history = { undo:[], redo:[] };
     try{
       assertSnapshotShape(state, true);
       raw = JSON.stringify(state);
-      if(invalidPrimaryRaw !== null && localStorage.getItem(STORAGE_KEY) === invalidPrimaryRaw){
+      const currentRaw = localStorage.getItem(STORAGE_KEY);
+      // Corruption can occur after boot (e.g. another tab or a storage edit).
+      // Inspect changed bytes before any overwrite, without re-normalizing
+      // the known primary on every action. Revision conflicts are Phase 3B.
+      if(currentRaw !== null && currentRaw !== lastValidatedPrimaryRaw && currentRaw !== invalidPrimaryRaw){
+        try{
+          parseStoredState(currentRaw);
+          lastValidatedPrimaryRaw = currentRaw;
+        }catch(_){
+          invalidPrimaryRaw = currentRaw;
+          persistence.load = "invalid";
+        }
+      }
+      if(invalidPrimaryRaw !== null && currentRaw === invalidPrimaryRaw){
         persistence.invalidPreserved = preserveInvalidPrimary(invalidPrimaryRaw);
         if(!persistence.invalidPreserved) throw new Error("Cannot preserve invalid saved state; refusing to overwrite.");
-        if(persistence.load === "invalid" && options.replaceInvalid !== true){
-          throw new Error("Invalid saved state has no usable backup. Confirm a new show or import before replacing it.");
-        }
-        replacingInvalid = persistence.load === "invalid";
       }
+      // A failed initial read must not permit a default snapshot to overwrite
+      // a valid saved show if storage later becomes available.
+      if(persistence.load === "invalid" && options.replaceInvalid !== true){
+        throw new Error("Saved state unavailable or invalid. Reload, or confirm a new show or import before replacing it.");
+      }
+      replacingInvalid = persistence.load === "invalid";
       localStorage.setItem(STORAGE_KEY, raw);
+      lastValidatedPrimaryRaw = raw;
+      invalidPrimaryRaw = null;
       persistence.save = "ok";
       if(replacingInvalid) persistence.load = "replaced";
     }catch(error){
@@ -877,7 +915,6 @@ if(!s.history) s.history = { undo:[], redo:[] };
   // before any live state, history or storage is changed.
   function prepareImportedState(s){
     assertSnapshotShape(s, true);
-    if(s.version != null && Number(s.version) !== 1) throw new Error("Unsupported show state version.");
     const ids = new Set();
     for(const slot of s.queue){
       if(typeof slot.id !== "string" || !slot.id.trim() || ids.has(slot.id)){
