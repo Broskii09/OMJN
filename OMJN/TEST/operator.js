@@ -549,6 +549,7 @@ setBgColor: document.getElementById("setBgColor"),
       const previousJson = JSON.stringify(state);
       isApplyingHistory = true;
       return setState(next, { afterCommit:() => {
+        hideQueueUndoNotice();
         if(direction === "undo"){ undoStack.pop(); redoStack.push(previousJson); }
         if(direction === "redo"){ redoStack.pop(); undoStack.push(previousJson); }
         undoStack = undoStack.slice(-HISTORY_LIMIT);
@@ -565,12 +566,10 @@ setBgColor: document.getElementById("setBgColor"),
   }
   function undo(){
     if(!OMJN.hasOperatorOwnership() || !undoStack.length) return;
-    hideQueueUndoNotice();
     return applyHistory(undoStack[undoStack.length-1], "undo");
   }
   function redo(){
     if(!OMJN.hasOperatorOwnership() || !redoStack.length) return;
-    hideQueueUndoNotice();
     return applyHistory(redoStack[redoStack.length-1], "redo");
   }
 
@@ -1192,13 +1191,13 @@ setBgColor: document.getElementById("setBgColor"),
     const ok = confirm("Delete this blank slot?");
     if(!ok) return;
 
-    if(selectedId === slotId) selectedId = null;
-    if(editingId === slotId) closeInlineEdit();
-
     updateState(s => {
       deleteBlankPaperSlotInState(s, slotId);
-    });
-    showQueueUndoNotice();
+    }, {afterCommit:()=>{
+      if(selectedId === slotId) selectedId = null;
+      if(editingId === slotId) closeInlineEdit();
+      showQueueUndoNotice();
+    }});
   }
 
   function deleteAllBlankPaperSlots(){
@@ -1211,8 +1210,6 @@ setBgColor: document.getElementById("setBgColor"),
       const saved = saveInlineEdit(editingId, { showNotice:false });
       if(!saved) return;
     }
-    if(blanks.some(slot => selectedId === slot.id)) selectedId = null;
-
     updateState(s => {
       const blankIds = (s.queue || [])
         .filter(x => x && isPaperPlaceholder(x) && !isDoneStatus(x.status))
@@ -1222,7 +1219,7 @@ setBgColor: document.getElementById("setBgColor"),
       }
       addPaperSlots(s, PAPER_SLOT_ADD_COUNT);
       syncSpecialAnchorsToCurrentOrder(s);
-    });
+    }, {afterCommit:()=>{ if(blanks.some(slot => selectedId === slot.id)) selectedId = null; }});
   }
 
   function insertSpecialAfterPaperSlot(s, slot, paperNumber){
@@ -2119,7 +2116,6 @@ setBgColor: document.getElementById("setBgColor"),
   function updateState(mutator, opts={}){
     if(!OMJN.hasOperatorOwnership()) return false;
     const recordHistory = opts.recordHistory !== false;
-    if(recordHistory && !opts.preserveUndoNotice) hideQueueUndoNotice();
     const s = cloneState(state);
     OMJN.ensureHouseBandQueues(s);
     // Ensure performer queue exists so mutators can push safely
@@ -2129,6 +2125,7 @@ setBgColor: document.getElementById("setBgColor"),
     normalizeQueueSpecialSlots(s);
     normalizePerformerQueue(s);
     return setState(s, {recordHistory, afterCommit:()=>{
+      if(recordHistory && !opts.preserveUndoNotice) hideQueueUndoNotice();
       if(typeof opts.afterCommit === "function") opts.afterCommit();
       for(const effect of effects){
         try{ effect(); }catch(error){ console.warn("Post-commit cleanup failed:", error); }
@@ -2219,7 +2216,7 @@ function clamp(n, min, max){ return Math.max(min, Math.min(max, n)); }
   function adjustLiveTimerDuration(deltaMs, minDurationMs){
     let nextRemainingMs = null;
 
-    updateState(s => {
+    const saved = updateState(s => {
       const cur = s.queue.find(x => x.id === s.currentSlotId);
       if(!cur) return;
       if(isUntimedTimerSlot(cur)) return;
@@ -2235,6 +2232,7 @@ function clamp(n, min, max){ return Math.max(min, Math.min(max, n)); }
       nextRemainingMs = next - liveElapsedMs;
     });
 
+    if(!saved) return;
     if(nextRemainingMs !== null && nextRemainingMs > 0){
       resetTimerUpReminderState();
     }
@@ -2530,7 +2528,7 @@ function escapeHtml(s){
     const idx = Math.max(0, presets.findIndex(p => p.id === cfg.activePresetId));
     const next = (idx + (dir > 0 ? 1 : -1) + presets.length) % presets.length;
     const nextId = presets[next].id;
-    updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.activePresetId = nextId; }, { recordHistory:false });
+    if(!updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.activePresetId = nextId; }, { recordHistory:false })) return;
     // If currently showing, restart timer on preset swap
     scheduleCrowdAutoHide();
     updateCrowdQuickButtons();
@@ -2538,7 +2536,7 @@ function escapeHtml(s){
   }
 
   function setCrowdEnabled(on){
-    updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.enabled = !!on; }, { recordHistory:false });
+    if(!updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.enabled = !!on; }, { recordHistory:false })) return;
     scheduleCrowdAutoHide();
   }
 
@@ -3677,7 +3675,7 @@ function escapeHtml(s){
 
     function saveCrowdPreset(){
       const data = readCrowdEditor();
-      updateState(s => {
+      const saved = updateState(s => {
         ensureCrowdDefaults(s);
         const cfg = s.viewerPrefs.crowdPrompts;
         const idx = cfg.presets.findIndex(p => p.id === cfg.activePresetId);
@@ -3685,6 +3683,7 @@ function escapeHtml(s){
           cfg.presets[idx] = Object.assign({}, cfg.presets[idx], data);
         }
       }, { recordHistory:false });
+      if(!saved) return;
       scheduleCrowdAutoHide();
       setCrowdEditorDirty(false);
       updateCrowdQuickButtons();
@@ -3717,7 +3716,7 @@ function escapeHtml(s){
       const active = getActiveCrowdPreset(cfg);
       const label = active?.name || active?.title || "this prompt";
       if(!confirm(`Delete "${label}"?`)) return;
-      updateState(s => {
+      const saved = updateState(s => {
         ensureCrowdDefaults(s);
         const cfg = s.viewerPrefs.crowdPrompts;
         if(cfg.presets.length <= 1) return;
@@ -3726,6 +3725,7 @@ function escapeHtml(s){
         const newIdx = Math.min(idx, cfg.presets.length - 1);
         cfg.activePresetId = cfg.presets[newIdx].id;
       }, { recordHistory:false });
+      if(!saved) return;
       scheduleCrowdAutoHide();
     }
 
@@ -3741,8 +3741,7 @@ function escapeHtml(s){
     if(els.setCrowdPreset){
       els.setCrowdPreset.addEventListener("change", () => {
         const id = String(els.setCrowdPreset.value || "");
-        updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.activePresetId = id; }, { recordHistory:false });
-        scheduleCrowdAutoHide();
+        if(updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.activePresetId = id; }, { recordHistory:false })) scheduleCrowdAutoHide();
       });
     }
     if(els.btnCrowdSave) els.btnCrowdSave.addEventListener("click", saveCrowdPreset);
@@ -5794,7 +5793,7 @@ function getDragAfterElement(container, y){
     const skillTags = parseTagsInput(els.hbAddTags?.value || "");
 
     if(!name) return;
-    updateState(st => {
+    const saved = updateState(st => {
       OMJN.ensureHouseBandQueues(st);
       OMJN.addHouseBandMember(st, {
         id: OMJN.uid("hb"),
@@ -5806,6 +5805,7 @@ function getDragAfterElement(container, y){
       });
     });
 
+    if(!saved) return;
     if(els.hbAddName) els.hbAddName.value = "";
     if(els.hbAddTags) els.hbAddTags.value = "";
     if(els.hbAddCustomInstrument) els.hbAddCustomInstrument.value = "";
@@ -6646,7 +6646,7 @@ function render(options = {}){
       return;
     }
 
-    updateState(s => {
+    const saved = updateState(s => {
       const slotTypeId = chosenType;
       const isCustom = slotTypeId === "custom";
       const customTypeLabel = isCustom ? OMJN.sanitizeText(els.addCustomLabel.value) : "";
@@ -6666,6 +6666,7 @@ function render(options = {}){
       s.queue.push(slot);
     });
 
+    if(!saved) return;
     els.addName.value = "";
     els.addName.focus();
 
@@ -6926,7 +6927,7 @@ function render(options = {}){
       : (afterPaperSlotNumber ? { afterPaperSlotNumber } : (opts.placeAt === "queueEnd" ? { placeAt: "queueEnd" } : null));
     let createdSlotId = null;
 
-    updateState(s => {
+    const saved = updateState(s => {
       const slot = {
         id: OMJN.uid("slot"),
         createdAt: Date.now(),
@@ -6943,6 +6944,7 @@ function render(options = {}){
       insertSpecialSlotWithContext(s, slot, insertContext);
     });
 
+    if(!saved) return null;
     if(opts.openEditor !== false && createdSlotId){
       openInlineEdit(createdSlotId);
       render();
@@ -7869,8 +7871,7 @@ function updateAdPreview(){
       const ok = confirm(`End performance and return to Splash? (Current: "${name}")`);
       if(!ok) return;
     }
-    endToSplash();
-    surfaceDueLastCallOnEnd();
+    if(endToSplash()) surfaceDueLastCallOnEnd();
   }
 
 function start(){
@@ -7933,7 +7934,7 @@ function start(){
   }
 
   function endToSplash(){
-    updateState(s => {
+    return updateState(s => {
       if(!s.currentSlotId){
         clearPendingTransitionForecast(s);
         s.phase = "SPLASH";
@@ -8029,7 +8030,7 @@ function start(){
     }
     // preserve show title
     fresh.showTitle = state.showTitle || fresh.showTitle;
-    if(setState(fresh, {replaceInvalid:true})) selectedId = null;
+    setState(fresh, {replaceInvalid:true, afterCommit:()=>{selectedId = null; closeInlineEdit();}});
   }
 
   async function handleImageUpload(file, slotIdOverride){
