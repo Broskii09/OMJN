@@ -1315,6 +1315,11 @@ test.describe("OMJN Phase 3C remote commands and acknowledgments",()=>{
     const soundboard=await context.newPage();
     await soundboard.route("https://**/*",route=>route.abort());
     await soundboard.goto("soundboard.html");
+    // Complete the normal user-gesture audio activation before interacting with remote controls.
+    if (await soundboard.locator("#sbEnableBtn").isVisible()) {
+      await soundboard.locator("#sbEnableBtn").click();
+    }
+    await expect(soundboard.locator("#sbEnable")).toBeHidden();
     const before=await timer(page);
     await soundboard.locator("#sbPlus30").click();
     await expect(soundboard.locator("#sbOperatorCommandStatus")).toContainText("Operator command confirmed");
