@@ -1195,3 +1195,129 @@ test.describe("OMJN Phase 3C canonical state synchronization",()=>{
     await current(viewer,recovered);
   });
 });
+
+test.describe("OMJN Phase 3C remote commands and acknowledgments",()=>{
+  const commandKey="omjn.test.command.v1";
+  const ownerKey="omjn.test.operator.owner.token.v1";
+  async function setup(page){
+    await page.goto("operator.html");
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    await addPerformerFromFirstOpenSlot(page,"Command Acknowledgment Test");
+    await startNextPerformer(page);
+  }
+  async function timer(page){return page.evaluate(()=>OMJN.loadState().timer.baseDurationMs);}
+  async function withoutBC(page){
+    await page.addInitScript(()=>Object.defineProperty(window,"BroadcastChannel",{configurable:true,value:undefined}));
+  }
+
+  test("asymmetric BroadcastChannel availability still delivers one command and committed acknowledgment",async({page,context})=>{
+    await withoutBC(page);
+    await setup(page);
+    const viewer=await openViewerPage(context,[]);
+    const before=await timer(page);
+    const ack=await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:30}));
+    expect(ack.status).toBe("applied");
+    expect(ack.revision).toBe(await page.evaluate(()=>OMJN.getCommittedRevision()));
+    expect(await timer(page)).toBe(before+30000);
+    await expect.poll(()=>viewer.evaluate(()=>OMJN.getSyncStatus().revision)).toBe(ack.revision);
+  });
+
+  test("dual transport sends exactly one delta; repeated ID returns cached result, not another commit",async({page,context})=>{
+    await setup(page);
+    const viewer=await openViewerPage(context,[]);
+    const before=await timer(page);
+    const ack=await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:30}));
+    expect(ack.status).toBe("applied");
+    const envelope=await viewer.evaluate(key=>JSON.parse(localStorage.getItem(key)),commandKey);
+    expect(envelope.id).toBe(ack.id);
+    await viewer.evaluate(envelope=>{
+      const bc=new BroadcastChannel("omjn_test_channel_v1");
+      bc.postMessage(envelope);
+      bc.close();
+    },envelope);
+    // A distinct command fences the preceding replay on the same sender channel.
+    const next=await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:30}));
+    expect(next.status).toBe("applied");
+    expect(next.revision).toBe(ack.revision+1);
+    expect(await timer(page)).toBe(before+60000);
+  });
+
+  test("failed save and inapplicable remote command receive rejection, successful retry is a new command",async({page,context})=>{
+    await setup(page);
+    const viewer=await openViewerPage(context,[]);
+    const before=await timer(page);
+    const revision=await page.evaluate(()=>OMJN.getCommittedRevision());
+    await page.evaluate(()=>{
+      window.__commandSetItem=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){
+        if(k===OMJN.scopedKey("showState.v1"))throw new DOMException("Simulated quota error","QuotaExceededError");
+        return window.__commandSetItem.call(this,k,v);
+      };
+    });
+    const failed=await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:30}));
+    expect(failed.status).toBe("rejected");
+    expect(failed.reason).toBe("state save failed");
+    expect(failed.revision).toBe(revision);
+    expect(await timer(page)).toBe(before);
+    await page.evaluate(()=>{Storage.prototype.setItem=window.__commandSetItem;});
+    const invalid=await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:0}));
+    expect(invalid.status).toBe("rejected");
+    const retry=await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:30}));
+    expect(retry.status).toBe("applied");
+    expect(retry.id).not.toBe(failed.id);
+    expect(await timer(page)).toBe(before+30000);
+  });
+
+  test("previous-owner replay cannot alter new Operator after explicit takeover",async({page,context})=>{
+    await setup(page);
+    const viewer=await openViewerPage(context,[]);
+    const standby=await context.newPage();
+    await standby.goto("operator.html");
+    await expect(standby.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    const before=await timer(page);
+    const ack=await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:30}));
+    expect(ack.status).toBe("applied");
+    const envelope=await viewer.evaluate(key=>JSON.parse(localStorage.getItem(key)),commandKey);
+    await page.close();
+    await standby.locator("#btnAcquireOperator").click();
+    await expect(standby.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    expect(await standby.evaluate(key=>localStorage.getItem(key),ownerKey)).not.toBe(envelope.owner);
+    await viewer.evaluate(envelope=>{
+      const bc=new BroadcastChannel("omjn_test_channel_v1");
+      bc.postMessage(envelope);
+      bc.close();
+    },envelope);
+    const next=await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:30}));
+    expect(next.status).toBe("applied");
+    expect(next.revision).toBe(ack.revision+1);
+    expect(await timer(standby)).toBe(before+60000);
+  });
+
+  test("lost acknowledgment reports unknown and does not automatically repeat timer delta",async({page,context})=>{
+    await setup(page);
+    const viewer=await context.newPage();
+    await withoutBC(viewer);
+    await viewer.addInitScript(()=>{
+      window.addEventListener("storage",e=>{
+        if(e.key==="omjn.test.command.ack.v1")e.stopImmediatePropagation();
+      });
+    });
+    await viewer.goto("viewer.html");
+    const before=await timer(page);
+    const result=await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:30}));
+    expect(result.status).toBe("unknown");
+    expect(result.reason).toBe("acknowledgment timed out");
+    expect(await timer(page)).toBe(before+30000);
+  });
+
+  test("Soundboard shows confirmed remote command separately from audio status",async({page,context})=>{
+    await setup(page);
+    const soundboard=await context.newPage();
+    await soundboard.route("https://**/*",route=>route.abort());
+    await soundboard.goto("soundboard.html");
+    const before=await timer(page);
+    await soundboard.locator("#sbPlus30").click();
+    await expect(soundboard.locator("#sbOperatorCommandStatus")).toContainText("Operator command confirmed");
+    expect(await timer(page)).toBe(before+30000);
+  });
+});
