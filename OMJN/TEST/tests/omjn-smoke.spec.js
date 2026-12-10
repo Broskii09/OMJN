@@ -1326,3 +1326,80 @@ test.describe("OMJN Phase 3C remote commands and acknowledgments",()=>{
     expect(await timer(page)).toBe(before+30000);
   });
 });
+
+
+test.describe("OMJN Phase 3D history and media retention",()=>{
+  const primary="omjn.test.showState.v1";
+  const history="omjn.test.operator.history.v1";
+  const marker="omjn.test.operator.history.commit.v1";
+  async function active(page){ await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active"); }
+  async function openSettings(page){
+    await page.locator("#btnSettings").click();
+    await page.locator('.settingsTabBtn[data-tab="viewer"]').click();
+  }
+  async function setup(page){
+    await page.goto("operator.html"); await active(page); await openSettings(page);
+    const png=await page.evaluate(()=>{
+      const c=document.createElement("canvas"); c.width=4;c.height=4;
+      const ctx=c.getContext("2d");ctx.fillStyle="#00c2ff";ctx.fillRect(0,0,4,4);
+      return c.toDataURL("image/png").split(",")[1];
+    });
+    await page.locator("#setSponsorUploadFile").setInputFiles({name:"history-sponsor.png",mimeType:"image/png",buffer:Buffer.from(png,"base64")});
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().viewerPrefs.sponsorBug.uploadAssetId)).toBeTruthy();
+    const id=await page.evaluate(()=>OMJN.loadState().viewerPrefs.sponsorBug.uploadAssetId);
+    await page.locator("#btnCloseSettings").click();
+    await addPerformerFromFirstOpenSlot(page,"Historical Media");
+    await openSettings(page);
+    await page.evaluate(()=>{
+      const remove=OMJN.deleteAsset;
+      OMJN.deleteAsset=async (...args)=>{const result=await remove(...args);window.__cleanupResult=result;return result;};
+    });
+    await page.locator("#btnClearSponsorUpload").click();
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().viewerPrefs.sponsorBug.uploadAssetId)).toBeNull();
+    await expect.poll(()=>page.evaluate(()=>window.__cleanupResult)).toBe(false);
+    await page.locator("#btnCloseSettings").click();
+    return id;
+  }
+  async function snapshot(page){return page.evaluate(keys=>keys.map(k=>localStorage.getItem(k)),[primary,history,marker]);}
+  async function sponsor(page){return page.evaluate(()=>OMJN.loadState().viewerPrefs.sponsorBug.uploadAssetId);}
+  async function blobExists(page,id){return page.evaluate(async id=>!!(await OMJN.getAsset(id)),id);}
+  test("sponsor removal retains a historical blob through undo redo and reload",async({page})=>{
+    const id=await setup(page);
+    expect(await blobExists(page,id)).toBe(true);
+    await page.locator("#btnUndo").click(); await expect.poll(()=>sponsor(page)).toBe(id);
+    expect(await blobExists(page,id)).toBe(true);
+    await page.locator("#btnRedo").click(); await expect.poll(()=>sponsor(page)).toBeNull();
+    await page.reload(); await active(page);
+    await page.locator("#btnUndo").click(); await expect.poll(()=>sponsor(page)).toBe(id);
+    expect(await blobExists(page,id)).toBe(true);
+  });
+  test("undo refuses to restore an unavailable historical blob without consuming history",async({page})=>{
+    const id=await setup(page);
+    // Simulate external loss, not the guarded application cleanup path.
+    await page.evaluate(id=>OMJN.deleteAsset(id),id);
+    expect(await blobExists(page,id)).toBe(false);
+    const before=await snapshot(page);
+    await page.locator("#btnUndo").click();
+    await expect(page.locator("#statusBanner")).toContainText("Undo/redo media missing");
+    expect(await snapshot(page)).toEqual(before);
+    await expect(page.locator("#btnUndo")).toBeEnabled();
+    await page.evaluate(id=>OMJN.putAsset(id,new Blob(["recovered"],{type:"image/png"})),id);
+    await page.locator("#btnUndo").click(); await expect.poll(()=>sponsor(page)).toBe(id);
+  });
+  test("unreadable recovery storage fails closed for otherwise unreferenced media cleanup",async({page})=>{
+    await page.goto("operator.html");await active(page);await openSettings(page);
+    const png=await page.evaluate(()=>{const c=document.createElement("canvas");c.width=4;c.height=4;return c.toDataURL("image/png").split(",")[1];});
+    await page.locator("#setSponsorUploadFile").setInputFiles({name:"retained.png",mimeType:"image/png",buffer:Buffer.from(png,"base64")});
+    await expect.poll(()=>sponsor(page)).toBeTruthy(); const id=await sponsor(page);
+    await page.evaluate(()=>{
+      const read=Storage.prototype.getItem;
+      Storage.prototype.getItem=function(k){if(k==="omjn.test.operator.history.unpaired.v1")throw new Error("Simulated unreadable quarantine");return read.call(this,k);};
+      const remove=OMJN.deleteAsset;
+      OMJN.deleteAsset=async (...args)=>{const result=await remove(...args);window.__cleanupResult=result;return result;};
+    });
+    await page.locator("#btnClearSponsorUpload").click();
+    await expect.poll(()=>sponsor(page)).toBeNull();
+    await expect.poll(()=>page.evaluate(()=>window.__cleanupResult)).toBe(false);
+    expect(await blobExists(page,id)).toBe(true);
+  });
+});

@@ -1606,10 +1606,15 @@ function houseBandActiveMembersByCategory(state){
     });
   }
 
-  async function writeAsset(assetId, blob, remove, session){
+  async function writeAsset(assetId, blob, remove, session, canDelete){
     if(!isOperatorSession(session)) throw new Error("Operator control ended before media operation.");
     const db = await openAssetDB();
     if(!isOperatorSession(session)){ db.close(); throw new Error("Operator control ended before media operation."); }
+    // Recheck reachability after asynchronous database opening, immediately before scheduling deletion.
+    if(remove && canDelete){
+      try{ if(!canDelete(assetId)){ db.close(); return false; } }
+      catch(error){ db.close(); throw error; }
+    }
     return new Promise((resolve, reject) => {
       let tx;
       try{
@@ -1651,8 +1656,8 @@ function houseBandActiveMembersByCategory(state){
     });
   }
 
-  function deleteAsset(assetId, session = getOperatorSession()){
-    return writeAsset(assetId, null, true, session);
+  function deleteAsset(assetId, session = getOperatorSession(), canDelete){
+    return writeAsset(assetId, null, true, session, canDelete);
   }
 
   // ---- Image compression (client-side) ----
