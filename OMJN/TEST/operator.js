@@ -1429,8 +1429,8 @@ setBgColor: document.getElementById("setBgColor"),
       return false;
     }
 
-    closeInlineEdit();
-    updateState(s => {
+    if(!OMJN.hasOperatorOwnership() || !currentSlot) return false;
+    const saved = updateState(s => {
       const slot = s.queue.find(x => x.id === slotId);
       if(!slot) return;
       const wasPlaceholder = isPaperPlaceholder(slot);
@@ -1495,10 +1495,10 @@ setBgColor: document.getElementById("setBgColor"),
       }
     });
 
-    if(showNotice){
-      showInlineSavedNotice(slotId);
-      render();
-    }
+    if(!saved) return false;
+    closeInlineEdit();
+    if(showNotice) showInlineSavedNotice(slotId);
+    render();
     return true;
   }
 
@@ -3759,26 +3759,29 @@ function escapeHtml(s){
 
     async function handleSponsorUpload(file){
       if(!file) return;
-      // Compress and store using existing asset system
-      const { blob, meta } = await OMJN.compressImageFile(file, { maxEdge: 1400, quality: 0.86, mime: "image/webp" });
-      if(!blob) return;
-      const assetId = OMJN.uid("sponsor");
-      await OMJN.putAsset(assetId, blob);
-      updateState((s, afterCommit) => {
-        ensureSponsorBugDefaults(s);
-        const sb = s.viewerPrefs.sponsorBug;
-        // Best-effort cleanup of prior upload
-        if(sb.uploadAssetId && sb.uploadAssetId !== assetId){
-          const old = sb.uploadAssetId;
-          delete s.assetsIndex[old];
-          afterCommit(() => OMJN.deleteAsset(old).catch(() => {}));
-        }
-        s.assetsIndex[assetId] = meta;
-        sb.uploadAssetId = assetId;
-        sb.sourceType = "upload";
-        sb.enabled = true;
-      }, { recordHistory:false });
-      updateSponsorPreviewAndStatus().catch(() => {});
+      const operation = beginOperatorOperation();
+      try{
+        const { blob, meta } = await OMJN.compressImageFile(file, { maxEdge: 1400, quality: 0.86, mime: "image/webp" });
+        assertOperatorOperation(operation);
+        if(!blob) return;
+        const assetId = OMJN.uid("sponsor");
+        await stageOperatorAsset(operation, assetId, blob);
+        const saved = updateState((s, afterCommit) => {
+          ensureSponsorBugDefaults(s);
+          const sb = s.viewerPrefs.sponsorBug;
+          if(sb.uploadAssetId && sb.uploadAssetId !== assetId){
+            const old = sb.uploadAssetId;
+            delete s.assetsIndex[old];
+            afterCommit(() => OMJN.deleteAsset(old).catch(() => {}));
+          }
+          s.assetsIndex[assetId] = meta;
+          sb.uploadAssetId = assetId;
+          sb.sourceType = "upload";
+          sb.enabled = true;
+        }, { recordHistory:false });
+        if(!saved) throw new Error("Sponsor image was not saved.");
+        updateSponsorPreviewAndStatus().catch(() => {});
+      }finally{ discardUncommittedAssets(operation); }
     }
 
     if(els.setSponsorEnabled){
@@ -3930,11 +3933,12 @@ function escapeHtml(s){
           assertOperatorOperation(operation);
           const imported = JSON.parse(text);
           if(!imported || typeof imported !== "object") throw new Error("Invalid file");
-          updateState(s => {
+          const saved = updateState(s => {
             if(imported.settings) s.settings = imported.settings;
             if(Array.isArray(imported.slotTypes) && imported.slotTypes.length) s.slotTypes = imported.slotTypes;
             if(imported.viewerPrefs) s.viewerPrefs = imported.viewerPrefs;
           }, { recordHistory:false });
+          if(!saved) throw new Error("Settings were not saved.");
         }catch(err){
           alert("Settings import failed: " + err.message);
         }finally{
@@ -7483,7 +7487,7 @@ function updateAdPreview(){
     setAdModalVisible(false);
   }
 
-  async function buildAdSlotFromModal(){
+  async function buildAdSlotFromModal(operation){
     const kind = getAdKind();
     const mode = String(els.adSource?.value || "preset");
     let label = OMJN.sanitizeText(els.adLabel?.value || "");
@@ -7526,7 +7530,7 @@ function updateAdPreview(){
       if(kind === "graphic" && !isImg) throw new Error("That file does not look like an image.");
 
       const assetId = OMJN.uid(kind === "video" ? "advid" : "adimg");
-      await OMJN.putAsset(assetId, f);
+      await stageOperatorAsset(operation, assetId, f);
       ad.source = "upload";
       ad.assetId = assetId;
       if(!label) label = deriveLabelFromPath(f.name) || "Ad";
@@ -7593,8 +7597,17 @@ function updateAdPreview(){
   }
 
   async function submitAdModal({ goLive=false }={}){
+    let operation;
     try{
       if(!state) return;
+      operation = beginOperatorOperation();
+      const context = adCtx;
+      const insertContextAtStart = adInsertContext ? {...adInsertContext} : null;
+      const afterPaperSlotAtStart = adInsertAfterPaperSlot;
+      const assertCurrentModal = () => {
+        assertOperatorOperation(operation);
+        if(!context || adCtx !== context || els.adModal?.hidden) throw new Error("Ad editor changed; retry.");
+      };
 
       if(adCtx?.mode === "edit" && adCtx.slotId){
         // Update existing slot in-place
@@ -7625,18 +7638,20 @@ function updateAdPreview(){
           if(kind === "graphic" && !isImg) throw new Error("That file does not look like an image.");
 
           const assetId = OMJN.uid(kind === "video" ? "advid" : "adimg");
-          await OMJN.putAsset(assetId, f);
+          await stageOperatorAsset(operation, assetId, f);
           newAd = { kind, source:"upload", assetId, ...videoOpts };
         }
+        assertCurrentModal();
         let adGoLiveResult = "";
-        updateState(s => {
-          const slot = s.queue.find(x => x.id === adCtx.slotId);
+        const saved = updateState(s => {
+          const slot = s.queue.find(x => x.id === context.slotId);
           if(!slot) return;
           slot.slotTypeId = (newAd && newAd.kind === "video") ? "ad_video" : "ad_graphic";
           slot.displayName = label || slot.displayName || "Ad";
           slot.ad = newAd || slot.ad;
           if(goLive) adGoLiveResult = activateAdSlotFromModal(s, slot);
         });
+        if(!saved) throw new Error("Ad changes were not saved.");
         closeAdModal();
         if(goLive && adGoLiveResult === "armed"){
           toast("Armed ad to run next.");
@@ -7644,13 +7659,14 @@ function updateAdPreview(){
         return;
       }
 
-      const slot = await buildAdSlotFromModal();
+      const slot = await buildAdSlotFromModal(operation);
+      assertCurrentModal();
       let adGoLiveResult = "";
 
-      updateState(s => {
-        const afterPaperSlotNumber = Math.round(Number(adInsertAfterPaperSlot || 0)) || null;
-        const insertContext = adInsertContext && typeof adInsertContext === "object"
-          ? { ...adInsertContext }
+      const saved = updateState(s => {
+        const afterPaperSlotNumber = Math.round(Number(afterPaperSlotAtStart || 0)) || null;
+        const insertContext = insertContextAtStart
+          ? { ...insertContextAtStart }
           : (afterPaperSlotNumber ? { afterPaperSlotNumber } : null);
         if(insertContext) insertSpecialSlotWithContext(s, slot, insertContext);
         else insertSlotSmart(s, slot);
@@ -7660,13 +7676,14 @@ function updateAdPreview(){
         }
       });
 
+      if(!saved) throw new Error("Ad was not saved.");
       closeAdModal();
       if(goLive && adGoLiveResult === "armed"){
         toast("Armed ad to run next.");
       }
     }catch(err){
       toast(String(err?.message || err || "Ad error"), { tone:"bad" });
-    }
+    }finally{ discardUncommittedAssets(operation); }
   }
 
   function setIntermissionPresetActive(val){
@@ -7989,27 +8006,27 @@ function start(){
   async function handleImageUpload(file, slotIdOverride){
     const targetId = slotIdOverride || selectedId;
     if(!targetId || !file) return;
-
-    // compress and store
-    const { blob, meta } = await OMJN.compressImageFile(file, { maxEdge: 1600, quality: 0.82, mime: "image/webp" });
-    if(!blob) return;
-
-    const assetId = OMJN.uid("asset");
-    await OMJN.putAsset(assetId, blob);
-
-    updateState(s => {
-      s.assetsIndex[assetId] = meta;
-      const slot = s.queue.find(x=>x.id===targetId);
-      if(!slot) return;
-      if(!slot.media) slot.media = { donationUrl:null, imageAssetId:null, mediaLayout:"NONE" };
-      slot.media.imageAssetId = assetId;
-
-      // if layout is NONE, default to IMAGE_ONLY
-      if(!slot.media.mediaLayout || slot.media.mediaLayout === "NONE"){
-        slot.media.mediaLayout = "IMAGE_ONLY";
-      }
-
-    });
+    let operation;
+    try{
+      operation = beginOperatorOperation();
+      const { blob, meta } = await OMJN.compressImageFile(file, { maxEdge: 1600, quality: 0.82, mime: "image/webp" });
+      assertOperatorOperation(operation);
+      if(!blob) return;
+      if(!state.queue.some(slot=>slot.id===targetId)) throw new Error("Image target no longer exists.");
+      const assetId = OMJN.uid("asset");
+      await stageOperatorAsset(operation, assetId, blob);
+      const saved = updateState(s => {
+        const slot = s.queue.find(x=>x.id===targetId);
+        if(!slot) throw new Error("Image target no longer exists.");
+        s.assetsIndex[assetId] = meta;
+        if(!slot.media) slot.media = { donationUrl:null, imageAssetId:null, mediaLayout:"NONE" };
+        slot.media.imageAssetId = assetId;
+        if(!slot.media.mediaLayout || slot.media.mediaLayout === "NONE") slot.media.mediaLayout = "IMAGE_ONLY";
+      });
+      if(!saved) throw new Error("Performer image was not saved.");
+    }catch(error){
+      alert("Image upload failed: " + error.message);
+    }finally{ discardUncommittedAssets(operation); }
   }
 
   function clearImage(slotIdOverride){
