@@ -1088,6 +1088,21 @@ if(!s.history) s.history = { undo:[], redo:[] };
 
   // Imports use the same legacy normalization, but reject malformed data
   // before any live state, history or storage is changed.
+  // All local media pointers consumed by Viewer. Keep this registry shared
+  // by history restoration, diagnostics and portable archive validation.
+  function mediaReferences(snapshot){
+    const refs = [];
+    const add = (container,key,kind) => {
+      const id = container?.[key];
+      if(typeof id === "string" && id) refs.push({container,key,id,kind});
+    };
+    for(const slot of snapshot.queue || []){
+      add(slot?.media,"imageAssetId","performer-image");
+      if(slot?.ad?.source === "upload") add(slot.ad,"assetId",slot.ad.kind === "video" || slot.slotTypeId === "ad_video" ? "video-ad" : "graphic-ad");
+    }
+    add(snapshot.viewerPrefs?.sponsorBug,"uploadAssetId","sponsor-image");
+    return refs;
+  }
   function prepareImportedState(s){
     assertSnapshotShape(s, true);
     const ids = new Set();
@@ -2114,7 +2129,7 @@ async function loadBitmapFromFile(f){
     
 
     computeNextTwo, computeNextThree, computeCurrent, computeTimer,
-    openAssetDB, putAsset, getAsset, listAssetKeys, deleteAsset, compressImageFile,
+    openAssetDB, putAsset, getAsset, listAssetKeys, deleteAsset, compressImageFile, mediaReferences,
     formatMMSS, sanitizeText, applyThemeToDocument,
     getSiteVersion, getLatestSiteVersion,
     getSiteUpdateStatus, checkForSiteUpdateNow, resetSiteUpdateDismissal, promptOpenTabsToRefresh

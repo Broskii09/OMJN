@@ -550,11 +550,7 @@ setBgColor: document.getElementById("setBgColor"),
   // Active references are distinct from metadata in assetsIndex. The latter
   // is also retained when inspecting recovery and history snapshots.
   function activeAssetIds(snapshot){
-    const ids = new Set();
-    const add = id => { if(typeof id === "string" && id) ids.add(id); };
-    for(const slot of snapshot.queue || []) add(slot?.media?.imageAssetId);
-    add(snapshot.viewerPrefs?.sponsorBug?.uploadAssetId);
-    return ids;
+    return new Set(OMJN.mediaReferences(snapshot).map(ref=>ref.id));
   }
 
   // Conservative exact-value/key traversal, including unknown legacy fields.
@@ -614,7 +610,7 @@ setBgColor: document.getElementById("setBgColor"),
     if(!output || !button || !OMJN.hasOperatorOwnership()) return;
     const session = OMJN.getOperatorSession(), revision = OMJN.getCommittedRevision();
     button.disabled = true;
-    output.textContent = "Scanning local image inventory…";
+    output.textContent = "Scanning local media inventory…";
     try{
       const keys = await OMJN.listAssetKeys();
       if(!OMJN.isOperatorSession(session) || OMJN.getCommittedRevision() !== revision){
@@ -624,8 +620,8 @@ setBgColor: document.getElementById("setBgColor"),
       const ids = new Set(keys.filter(key => typeof key === "string"));
       const active = activeAssetIds(state);
       const missing = [...active].filter(id => !ids.has(id));
-      const lines = ["Stored image keys: " + keys.length, "Active image references: " + active.size,
-        "Missing active images: " + missing.length];
+      const lines = ["Stored media keys: " + keys.length, "Active media references: " + active.size,
+        "Missing active media: " + missing.length];
       if(missing.length) lines.push("Missing IDs: " + missing.slice(0,20).join(", ") + (missing.length > 20 ? " …" : ""));
       try{
         if(keys.length !== ids.size) throw new Error("Unexpected asset key type.");
@@ -638,7 +634,7 @@ setBgColor: document.getElementById("setBgColor"),
       }catch(error){
         lines.push("Reference inventory incomplete — unreferenced candidates unknown. No deletion is safe.");
       }
-      lines.push("Read-only snapshot; no images deleted. Candidates may include pending uploads.");
+      lines.push("Read-only snapshot; no media deleted. Candidates may include pending uploads.");
       output.textContent = lines.join("\n");
     }catch(error){
       output.textContent = "Asset inventory unavailable: " + (error?.message || String(error));

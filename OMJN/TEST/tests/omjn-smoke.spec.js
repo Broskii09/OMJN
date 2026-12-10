@@ -1443,6 +1443,9 @@ test.describe("OMJN Phase 3D history boundaries and asset diagnostics",()=>{
     await startNextPerformer(page);
     page.once("dialog",d=>d.accept());await page.locator("#btnEnd").click();
     await expect(page.locator("#statusBanner")).toContainText("Phase: SPLASH");
+    const completed=page.locator("details.doneDetails");
+    if(!(await completed.evaluate(el=>el.open))) await completed.locator("summary").click();
+    await expect(row.locator(".qActionDelete")).toBeVisible();
     page.once("dialog",d=>d.accept());await row.locator(".qActionDelete").click();
     await expect.poll(()=>slot(page,name)).toBeNull();
     expect(await hasBlob(page,id)).toBe(true);
@@ -1517,5 +1520,54 @@ test.describe("OMJN Phase 3D history boundaries and asset diagnostics",()=>{
     const stream=await download.createReadStream();const parts=[];for await(const part of stream)parts.push(part);
     const data=JSON.parse(Buffer.concat(parts).toString("utf8"));expect(data.records.quarantine).toBe("malformed recovery bytes");expect(data.scope).toBe("test");
     expect(await snapshot(page)).toEqual(before);
+  });
+});
+
+
+test.describe("OMJN Phase 3D media reference closeout",()=>{
+  const primary="omjn.test.showState.v1",history="omjn.test.operator.history.v1",marker="omjn.test.operator.history.commit.v1";
+  test("uploaded graphic and video ads count as active media and missing media",async({page})=>{
+    await page.goto("operator.html");await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    const fixture=await page.evaluate(async()=>{
+      const s=OMJN.defaultState();
+      s.operatorPrefs.enableSponsorAdSlots=true;
+      const ad=(id,kind)=>({id,displayName:id,slotTypeId:kind==="video"?"ad_video":"ad_graphic",status:"QUEUED",ad:{kind,source:"upload",assetId:id}});
+      s.queue=[ad("qa-graphic","graphic"),ad("qa-video","video")];
+      await OMJN.putAsset("qa-graphic",new Blob(["fixture"],{type:"image/png"}));
+      return s;
+    });
+    await page.locator("#importFile").setInputFiles({name:"ad-state.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(fixture))});
+    await expect.poll(()=>page.evaluate(()=>OMJN.mediaReferences(OMJN.loadState()).map(r=>r.id).sort())).toEqual(["qa-graphic","qa-video"]);
+    await page.locator("#btnSettings").click();await page.locator('.settingsTabBtn[data-tab="advanced"]').click();
+    await page.locator("#btnScanAssetInventory").click();
+    const result=page.locator("#assetInventoryStatus");
+    await expect(result).toContainText("Active media references: 2");
+    await expect(result).toContainText("Missing active media: 1");
+    await expect(result).toContainText("Missing IDs: qa-video");
+    await expect(result).toContainText("Unreferenced candidates: 0");
+  });
+  test("history refuses missing uploaded ad and ignores stale async restore after handoff",async({page})=>{
+    await page.goto("operator.html");await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    await addPerformerFromFirstOpenSlot(page,"History anchor");
+    await page.evaluate(({primary,history,marker})=>{
+      const state=JSON.parse(localStorage.getItem(primary));
+      state.queue.push({id:"qa-ad",displayName:"Historical Ad",slotTypeId:"ad_video",status:"QUEUED",ad:{kind:"video",source:"upload",assetId:"qa-video"}});
+      const raw=JSON.stringify({undo:[JSON.stringify(state)],redo:[]});
+      const old=JSON.parse(localStorage.getItem(marker));let h=2166136261;
+      for(let i=0;i<raw.length;i++)h=Math.imul(h^raw.charCodeAt(i),16777619);
+      localStorage.setItem(history,raw);localStorage.setItem(marker,JSON.stringify({state:old.state,history:raw.length+":"+(h>>>0).toString(16)}));
+    },{primary,history,marker});
+    await page.reload();await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    const before=await page.evaluate(keys=>keys.map(k=>localStorage.getItem(k)),[primary,history,marker]);
+    await page.locator("#btnUndo").click();
+    await expect(page.locator("#statusBanner")).toContainText("Undo/redo media missing");
+    expect(await page.evaluate(keys=>keys.map(k=>localStorage.getItem(k)),[primary,history,marker])).toEqual(before);
+    await page.evaluate(()=>{const get=OMJN.getAsset;OMJN.getAsset=async id=>id==="qa-video"?new Promise(resolve=>{window.__finishHistory=()=>resolve(new Blob(["video"],{type:"video/mp4"}));}):get(id);});
+    await page.locator("#btnUndo").click();await expect.poll(()=>page.evaluate(()=>typeof window.__finishHistory)).toBe("function");
+    await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent("pagehide",{persisted:true})));
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    await page.locator("#btnAcquireOperator").click();await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    await page.evaluate(()=>window.__finishHistory());
+    expect(await page.evaluate(keys=>keys.map(k=>localStorage.getItem(k)),[primary,history,marker])).toEqual(before);
   });
 });
