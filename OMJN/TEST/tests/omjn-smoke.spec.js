@@ -993,6 +993,9 @@ test.describe("OMJN Phase 3B transaction UI closeout",()=>{
     const before=await persisted(page);
     const row=page.locator('.paperSlotEmpty[data-paper-slot="3"]');
     await expect(row).toBeVisible();
+    const id=await row.getAttribute("data-id");
+    expect(id).toBeTruthy();
+    const count=await page.locator(".paperSlotEmpty").count();
     await fail(page);
     page.once("dialog",d=>d.accept());
     await row.locator(".qActionDeleteBlank").click();
@@ -1003,7 +1006,9 @@ test.describe("OMJN Phase 3B transaction UI closeout",()=>{
     await restore(page);
     page.once("dialog",d=>d.accept());
     await row.locator(".qActionDeleteBlank").click();
-    await expect(row).toHaveCount(0);
+    // Subsequent paper numbers compact, so assert the deleted identity.
+    await expect.poll(()=>page.evaluate(id=>OMJN.loadState().queue.some(s=>s.id===id),id)).toBe(false);
+    await expect(page.locator(".paperSlotEmpty")).toHaveCount(count-1);
     await expect(page.locator("#queueUndoNotice")).toBeVisible();
     await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
   });
