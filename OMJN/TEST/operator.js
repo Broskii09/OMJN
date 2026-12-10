@@ -5940,7 +5940,11 @@ function renderKPIs(nowMs = Date.now()){
     els.statusBanner.innerHTML = "";
     els.statusBanner.appendChild(mk(`Phase: ${phaseLabel}`, phaseDot));
     els.statusBanner.appendChild(mk(`Viewer: ${viewerOk ? "Connected" : "Not detected"}`, viewerOk ? "good" : "bad"));
-    els.statusBanner.appendChild(mk(savedText));
+    const persistence = OMJN.getPersistenceStatus();
+    els.statusBanner.appendChild(mk(persistence.save === "failed" ? "SAVE FAILED — changes not persisted" : savedText, persistence.save === "failed" ? "bad" : ""));
+    if(persistence.load === "recovered") els.statusBanner.appendChild(mk("Recovered saved backup — verify queue and timer", "warn"));
+    if(persistence.load === "invalid") els.statusBanner.appendChild(mk(persistence.invalidPreserved ? "Saved state invalid — original preserved" : "Saved state unavailable — check before continuing", "bad"));
+    if(persistence.backup === "failed" || persistence.backup === "skipped") els.statusBanner.appendChild(mk("Recovery backup not updated", "warn"));
     els.statusBanner.appendChild(mk(`Queue: ${activeCount} active • ${doneCount} completed`));
   }
 
@@ -7913,19 +7917,20 @@ function start(){
 
   async function importShowStateFile(file){
     const text = await file.text();
-    const parsed = JSON.parse(text);
-    if(!parsed || typeof parsed !== "object") throw new Error("Invalid JSON.");
-    if(!Array.isArray(parsed.queue)) parsed.queue = [];
-    if(!parsed.viewerPrefs) parsed.viewerPrefs = {};
-    if(!parsed.operatorPrefs) parsed.operatorPrefs = parsed.operatorPrefs || {};
+    const parsed = OMJN.prepareImportedState(JSON.parse(text));
+    OMJN.ensureHouseBandQueues(parsed);
+    normalizeQueueSpecialSlots(parsed);
+    // Persist exactly once before replacing the active state or clearing history.
+    // Failed validation or persistence leaves the active show and history intact.
+    if(!OMJN.publish(parsed)) throw new Error("Unable to save imported show. Existing show retained.");
 
+    state = parsed;
     undoStack = [];
     redoStack = [];
     saveHistory();
-    setState(parsed);
-    OMJN.saveState(parsed);
-    OMJN.publish(parsed);
     selectedId = null;
+    OMJN.applyThemeToDocument(document, state);
+    render();
   }
 
   function exportJSON(){
