@@ -4110,6 +4110,12 @@ function escapeHtml(s){
 
     document.getElementById("btnScanAssetInventory")?.addEventListener("click",()=>{ void scanAssetInventory(); });
     document.getElementById("btnExportHistoryRecovery")?.addEventListener("click",exportHistoryRecovery);
+    document.getElementById("btnExportShowArchive")?.addEventListener("click",()=>{void exportShowArchiveFile();});
+    document.getElementById("btnImportShowArchive")?.addEventListener("click",()=>document.getElementById("showArchiveFile")?.click());
+    document.getElementById("showArchiveFile")?.addEventListener("change",event=>{
+      const file=event.target.files?.[0];event.target.value="";
+      if(file)void importShowArchiveFile(file);
+    });
 
     // Settings tabs (Viewer / Timer / Visualizer / Crowd / Advanced)
     if(els.settingsModal && !els.settingsModal.dataset.tabsBound){
@@ -8269,6 +8275,85 @@ function start(){
 
   function exportJSON(){
     exportShowState();
+  }
+
+
+  // Portable archives are separate from legacy JSON import/export.
+  let archiveBusy=false;
+  function setArchiveStatus(message){
+    const node=document.getElementById("showArchiveStatus");if(node)node.textContent=message;
+  }
+  function setArchiveBusy(busy){
+    archiveBusy=busy;
+    for(const id of ["btnExportShowArchive","btnImportShowArchive","showArchiveFile"]){
+      const el=document.getElementById(id);if(el)el.disabled=busy;
+    }
+  }
+  async function exportShowArchiveFile(){
+    if(archiveBusy||!OMJN.hasOperatorOwnership())return;
+    setArchiveBusy(true);
+    try{
+      const operation=beginOperatorOperation(),check=()=>assertOperatorOperation(operation);
+      setArchiveStatus("Preparing archive and verifying local media…");
+      const snapshot=OMJN.freezeArchiveShow(state);
+      const blob=await OMJN.showArchiveCodec.encode(snapshot,id=>OMJN.getAsset(id),check);check();
+      const url=URL.createObjectURL(blob),a=document.createElement("a");
+      a.href=url;a.download="omjn-show-"+new Date().toISOString().replace(/[:.]/g,"-")+".omjnshow";
+      document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+      setArchiveStatus("Archive exported — save the file outside this browser.");
+    }catch(error){setArchiveStatus("Archive export failed: "+(error?.message||String(error)));}
+    finally{setArchiveBusy(false);}
+  }
+  async function importShowArchiveFile(file){
+    if(archiveBusy||!OMJN.hasOperatorOwnership())return;
+    const assertInactive=()=>{
+      if(state.phase!=="SPLASH"||state.currentSlotId!=null||state.timer?.running)throw Error("End the current performance or ad before restoring an archive.");
+    };
+    setArchiveBusy(true);
+    let committed=false,postCommitError=false;
+    try{
+      assertInactive();
+      const operation=beginOperatorOperation(),check=()=>{assertOperatorOperation(operation);assertInactive();};
+      setArchiveStatus("Validating archive and SHA-256 media hashes…");
+      const result=await OMJN.restoreShowArchive({
+        codec:OMJN.showArchiveCodec,file,assertCurrent:check,
+        approve:({state:next,assetCount,createdAt})=>{
+          OMJN.prepareSafeArchiveRestore(next);
+          return confirm("Restore portable show archive?\n\nShow: "+String(next.showTitle||"Untitled")+"\nCreated: "+createdAt+"\nLocal media: "+assetCount+"\n\nThis replaces the current show and clears undo/redo after a successful save. Existing media is retained. Running performers restore paused; active ads are returned to the queue. External URLs and Soundboard media are not included. Export a backup of this show first if needed.");
+        },
+        newId:()=>"archive_"+crypto.randomUUID(),
+        prepareForRestore:next=>{
+          OMJN.ensureHouseBandQueues(next);normalizeQueueSpecialSlots(next);
+          return OMJN.prepareSafeArchiveRestore(next);
+        },
+        stageBatch:async(entries)=>{
+          check();setArchiveStatus("Staging validated media in browser storage…");
+          await OMJN.stageArchiveAssets(entries,operation.session,operation.revision);
+        },
+        commit:next=>{
+          check();setArchiveStatus("Saving replacement show…");
+          if(!OMJN.publish(next,{replaceInvalid:true}))return false;
+          committed=true;
+          // Primary commit succeeded; never report false or delete staged
+          // assets if history persistence or subsequent rendering fails.
+          state=next;undoStack=[];redoStack=[];historyRestorePending=null;isApplyingHistory=false;selectedId=null;
+          try{
+            hideQueueUndoNotice();closeInlineEdit();saveHistory();
+            OMJN.applyThemeToDocument(document,state);render({skipNightReset:true});
+          }catch(error){postCommitError=true;console.error("Archive committed; UI refresh failed:",error);}
+          return true;
+        },
+        cleanup:async ids=>{
+          for(const id of ids){check();await deleteUnreferencedAsset(id,operation.session);}
+        }
+      });
+      if(result.status==="canceled")setArchiveStatus("Archive restoration canceled. Existing show unchanged.");
+      else setArchiveStatus("Archive restored — "+result.assetCount+" local media asset(s)."+(postCommitError?" Reload before continuing; UI refresh failed.":historyStatus==="failed"?" History reset could not be persisted; see status warning.":""));
+    }catch(error){
+      if(committed)setArchiveStatus("Archive committed; reload to confirm the restored show.");
+      else setArchiveStatus("Archive restore failed: "+(error?.message||String(error)));
+      renderStatusBanner();
+    }finally{setArchiveBusy(false);}
   }
 
   function importJSON(file){

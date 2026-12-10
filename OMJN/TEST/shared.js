@@ -1688,6 +1688,222 @@ function houseBandActiveMembersByCategory(state){
     return writeAsset(assetId, null, true, session, canDelete);
   }
 
+
+  // Phase 3E v1 portable show archive. Adapted from the tested standalone
+  // codec/coordinator; no storage writes in codec and no new runtime dependency.
+  function createShowArchiveCodec({mediaReferences, prepareImportedState}) {
+    const MAGIC = "OMJNA001", HEADER_BYTES = 44;
+    const LIMITS = Object.freeze({manifest:2*1024*1024,state:1024*1024,asset:48*1024*1024,media:128*1024*1024,count:256,depth:48,nodes:100000});
+    const encoder = new TextEncoder(), decoder = new TextDecoder("utf-8",{fatal:true});
+    const own = (obj,key)=>Object.prototype.hasOwnProperty.call(obj,key);
+    const assert = (condition,message)=>{if(!condition)throw new Error(message);};
+    const maxArchive = HEADER_BYTES + LIMITS.manifest + LIMITS.media;
+    const idOK = id => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/.test(id) && !["constructor","prototype","__proto__"].includes(id);
+    const mimeOK = type => typeof type === "string" && /^(image|video)\/[a-z0-9][a-z0-9.+-]{0,79}$/.test(type);
+    const hex = bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+    async function digest(blob){
+      assert(globalThis.crypto?.subtle,"Archive integrity requires a secure browser context.");
+      return new Uint8Array(await crypto.subtle.digest("SHA-256",await blob.arrayBuffer()));
+    }
+    function validateJSON(value){
+      const work=[[value,0]];let nodes=0;
+      while(work.length){
+        const [v,depth]=work.pop();
+        assert(++nodes<=LIMITS.nodes&&depth<=LIMITS.depth,"Archive JSON complexity limit exceeded.");
+        if(v&&typeof v==="object"){
+          for(const [key,child] of Object.entries(v)){
+            assert(!["__proto__","prototype","constructor"].includes(key),"Unsafe archive object key.");
+            work.push([child,depth+1]);
+          }
+        }else assert(v===null||typeof v==="string"||typeof v==="boolean"||(typeof v==="number"&&Number.isFinite(v)),"Unsupported archive JSON value.");
+      }
+    }
+    function stateForArchive(value){
+      validateJSON(value);
+      const text=JSON.stringify(value);
+      assert(encoder.encode(text).length<=LIMITS.state,"Show snapshot exceeds archive state limit.");
+      const state=prepareImportedState(JSON.parse(text));
+      validateJSON(state);
+      assert(encoder.encode(JSON.stringify(state)).length<=LIMITS.state,"Normalized show exceeds archive state limit.");
+      return state;
+    }
+    function requiredMedia(state){
+      const refs=mediaReferences(state),ids=new Map();
+      const optionalId=(value,label)=>assert(value==null||value===""||idOK(value),"Invalid "+label+" asset ID.");
+      for(const slot of state.queue||[]){
+        optionalId(slot?.media?.imageAssetId,"performer");
+        if(String(slot?.ad?.source||slot?.ad?.sourceMode||"").toLowerCase()==="upload")
+          assert(idOK(slot.ad.assetId),"Uploaded ad has no valid asset ID.");
+      }
+      optionalId(state.viewerPrefs?.sponsorBug?.uploadAssetId,"sponsor");
+      for(const ref of refs){
+        assert(idOK(ref.id),"Invalid local media ID.");
+        const group=ids.get(ref.id)||[];group.push(ref);ids.set(ref.id,group);
+      }
+      assert(ids.size<=LIMITS.count,"Too many local assets for one archive.");
+      return ids;
+    }
+    function validateType(type,refs){
+      assert(mimeOK(type),"Unsupported local media type.");
+      for(const ref of refs)assert(type.startsWith(ref.kind==="video-ad"?"video/":"image/"),"Media type conflicts with show reference.");
+    }
+    async function encode(snapshot,getAsset,check=()=>{}){
+      check();const createdAt=new Date().toISOString(),state=stateForArchive(snapshot),refs=requiredMedia(state);
+      const entries=[],payloads=[];let total=0;
+      for(const [id,uses] of refs){
+        const blob=await getAsset(id);check();
+        assert(blob instanceof Blob&&blob.size>0,"Missing or empty local media: "+id);
+        validateType(blob.type,uses);
+        assert(blob.size<=LIMITS.asset&&(total+=blob.size)<=LIMITS.media,"Archive media size limit exceeded.");
+        entries.push({id,mime:blob.type,bytes:blob.size,sha256:hex(await digest(blob))});check();payloads.push(blob);
+      }
+      const manifest={format:"omjn-show",version:1,createdAt,state,assets:entries};
+      const json=encoder.encode(JSON.stringify(manifest));
+      assert(json.length<=LIMITS.manifest,"Archive manifest exceeds size limit.");
+      const header=new Uint8Array(HEADER_BYTES);header.set(encoder.encode(MAGIC));
+      new DataView(header.buffer).setUint32(8,json.length,false);
+      header.set(await digest(new Blob([json])),12);check();
+      return new Blob([header,json,...payloads],{type:"application/octet-stream"});
+    }
+    async function decode(file,check=()=>{}){
+      check();assert(file instanceof Blob&&file.size>=HEADER_BYTES&&file.size<=maxArchive,"Archive size is invalid.");
+      const head=new Uint8Array(await file.slice(0,HEADER_BYTES).arrayBuffer());check();
+      assert(decoder.decode(head.slice(0,8))===MAGIC,"Unsupported archive header.");
+      const size=new DataView(head.buffer).getUint32(8,false);
+      assert(size>0&&size<=LIMITS.manifest&&HEADER_BYTES+size<=file.size,"Invalid manifest length.");
+      const manifestBlob=file.slice(HEADER_BYTES,HEADER_BYTES+size);
+      assert(hex(await digest(manifestBlob))===hex(head.slice(12)),"Manifest SHA-256 mismatch.");check();
+      const manifest=JSON.parse(decoder.decode(await manifestBlob.arrayBuffer()));check();validateJSON(manifest);
+      assert(manifest&&manifest.format==="omjn-show"&&manifest.version===1,"Unsupported archive version.");
+      assert(typeof manifest.createdAt==="string"&&Number.isFinite(Date.parse(manifest.createdAt)),"Invalid archive creation date.");
+      assert(Array.isArray(manifest.assets)&&manifest.assets.length<=LIMITS.count,"Invalid asset manifest.");
+      const state=stateForArchive(manifest.state),refs=requiredMedia(state),entries=new Map();
+      let offset=HEADER_BYTES+size,total=0;
+      for(const item of manifest.assets){
+        assert(item&&idOK(item.id)&&refs.has(item.id)&&!entries.has(item.id),"Duplicate, unexpected or invalid asset ID.");
+        validateType(item.mime,refs.get(item.id));
+        assert(Number.isSafeInteger(item.bytes)&&item.bytes>0&&item.bytes<=LIMITS.asset&&(total+=item.bytes)<=LIMITS.media,"Invalid asset size.");
+        assert(typeof item.sha256==="string"&&/^[a-f0-9]{64}$/.test(item.sha256),"Invalid asset digest.");
+        assert(offset+item.bytes<=file.size,"Archive payload is truncated.");
+        const blob=file.slice(offset,offset+item.bytes,item.mime);offset+=item.bytes;
+        assert(hex(await digest(blob))===item.sha256,"Asset SHA-256 mismatch: "+item.id);check();
+        entries.set(item.id,blob);
+      }
+      assert(offset===file.size&&entries.size===refs.size,"Archive has missing or trailing payloads.");
+      check();return {state,entries,createdAt:manifest.createdAt};
+    }
+    function remap(decoded,newId){
+      const state=JSON.parse(JSON.stringify(decoded.state)),refs=requiredMedia(state),entries=[],index=Object.create(null),assigned=new Set();
+      for(const [oldId,uses] of refs){
+        const id=newId();assert(idOK(id)&&!assigned.has(id),"Invalid or duplicate replacement ID.");assigned.add(id);
+        const blob=decoded.entries.get(oldId);assert(blob instanceof Blob,"Missing validated payload.");
+        for(const ref of uses)ref.container[ref.key]=id;
+        index[id]={...(own(state.assetsIndex||{},oldId)?state.assetsIndex[oldId]:{}),mime:blob.type,bytes:blob.size};
+        entries.push({id,blob});
+      }
+      state.assetsIndex=index;
+      return {state,entries};
+    }
+    return Object.freeze({encode,decode,remap,limits:LIMITS});
+  }
+  const showArchiveCodec=createShowArchiveCodec({mediaReferences,prepareImportedState});
+
+  // Match existing pause semantics; capture elapsed at the exporting machine,
+  // and never allow transfer time to accrue. Ads always restore queued.
+  function freezeArchiveShow(state){
+    const snapshot=JSON.parse(JSON.stringify(state));
+    const current=snapshot.queue?.find(slot=>slot.id===snapshot.currentSlotId);
+    if(!snapshot.timer||typeof snapshot.timer!=="object")throw Error("Invalid archive timer.");
+    const liveish=snapshot.phase==="LIVE"||snapshot.phase==="PAUSED";
+    if(liveish&&!current)throw Error("Archive current slot is missing.");
+    if(liveish&&current&&isAdSlotType(current.slotTypeId)){
+      current.status="QUEUED";
+      for(const key of ["actualStartedAt","actualEndedAt","actualDurationMs","actualWallDurationMs","completedAt"])current[key]=null;
+      snapshot.currentSlotId=null;snapshot.phase="SPLASH";
+      snapshot.timer={running:false,startedAt:null,pausedAt:null,elapsedMs:0,baseDurationMs:null};
+      if(snapshot.operatorPrefs)snapshot.operatorPrefs.armedNextSlotId=null;
+    }else if(liveish&&current){
+      const elapsed=snapshot.timer.running?computeTimer(snapshot).elapsedMs:Number(snapshot.timer.elapsedMs||0);
+      if(!Number.isFinite(elapsed)||elapsed<0)throw Error("Invalid captured elapsed time.");
+      snapshot.phase="PAUSED";snapshot.timer.running=false;snapshot.timer.startedAt=null;
+      snapshot.timer.pausedAt=Date.now();snapshot.timer.elapsedMs=elapsed;
+    }else{
+      if(snapshot.currentSlotId!=null||snapshot.timer.running)throw Error("Inconsistent inactive archive state.");
+      snapshot.timer.startedAt=null;snapshot.timer.running=false;
+    }
+    if(snapshot.transitionForecast){
+      snapshot.transitionForecast.pendingStartedAt=null;
+      snapshot.transitionForecast.pendingFromSlotId=null;
+    }
+    return snapshot;
+  }
+  function prepareSafeArchiveRestore(state){
+    if(state.timer?.running)throw Error("Archive contains an unfrozen running timer.");
+    if(state.phase==="LIVE")throw Error("Archive contains an unsafe live state.");
+    if(state.phase==="PAUSED"){
+      const current=state.queue?.find(slot=>slot.id===state.currentSlotId);
+      if(!current||isAdSlotType(current.slotTypeId))throw Error("Archive contains an unsafe paused advertisement.");
+    }
+    if(state.phase==="SPLASH"&&state.currentSlotId!=null)throw Error("Archive contains an inactive current slot.");
+    return state;
+  }
+
+  // Insert-only, one transaction. Never assume ownership of any key if a
+  // collision/abort occurs, and never overwrite an existing local asset.
+  async function stageArchiveAssets(entries,session,revision){
+    const check=()=>{
+      if(!isOperatorSession(session)||getCommittedRevision()!==revision)throw Error("Operator or show changed during archive staging.");
+    };
+    check();
+    const limits=showArchiveCodec.limits,ids=new Set();let bytes=0;
+    if(!Array.isArray(entries)||entries.length>limits.count)throw Error("Invalid staged archive asset count.");
+    for(const entry of entries){
+      if(!entry||typeof entry.id!=="string"||!entry.id||ids.has(entry.id)||!(entry.blob instanceof Blob)||entry.blob.size<=0||entry.blob.size>limits.asset||(bytes+=entry.blob.size)>limits.media)throw Error("Invalid staged archive asset.");
+      ids.add(entry.id);
+    }
+    if(!entries.length)return true;
+    const db=await openAssetDB();
+    try{check();}catch(error){db.close();throw error;}
+    return new Promise((resolve,reject)=>{
+      let tx;
+      const finish=error=>{
+        if(tx)ownerMediaTransactions.delete(tx);
+        db.close();
+        if(error){reject(error);return;}
+        try{check();resolve(true);}catch(stale){reject(stale);}
+      };
+      try{
+        tx=db.transaction(ASSET_DB.store,"readwrite");ownerMediaTransactions.add(tx);
+        tx.oncomplete=()=>finish(null);
+        tx.onabort=()=>finish(tx.error||Error("Archive media transaction aborted."));
+        const store=tx.objectStore(ASSET_DB.store);
+        for(const entry of entries)store.add(entry.blob,entry.id);
+      }catch(error){
+        if(tx){try{tx.abort();}catch(_){}}
+        finish(error);
+      }
+    });
+  }
+  async function restoreShowArchive({codec,file,assertCurrent,approve,newId,stageBatch,commit,cleanup,prepareForRestore=s=>s}){
+    assertCurrent();
+    const decoded=await codec.decode(file,assertCurrent);assertCurrent();
+    const confirmed=await approve({createdAt:decoded.createdAt,state:decoded.state,assetCount:decoded.entries.size});assertCurrent();
+    if(!confirmed)return {status:"canceled"};
+    const staged=codec.remap(decoded,newId),state=prepareForRestore(staged.state);assertCurrent();
+    await stageBatch(staged.entries,assertCurrent);
+    const ids=staged.entries.map(e=>e.id);let commitStarted=false;
+    try{
+      assertCurrent();commitStarted=true;
+      const result=commit(state);
+      if(result===true)return {status:"applied",assetCount:ids.length};
+      if(result!==false)throw Error("Archive commit outcome unknown; retain staged media.");
+      commitStarted=false;throw Error("Show save failed; original show retained.");
+    }catch(error){
+      if(!commitStarted){try{assertCurrent();await cleanup(ids);}catch(_){/* safe retention */}}
+      throw error;
+    }
+  }
+
   // ---- Image compression (client-side) ----
   async function compressImageFile(file, opts={}){
     // opts: maxEdge, quality, mime
@@ -2131,6 +2347,7 @@ async function loadBitmapFromFile(f){
 
     computeNextTwo, computeNextThree, computeCurrent, computeTimer,
     openAssetDB, putAsset, getAsset, listAssetKeys, deleteAsset, compressImageFile, mediaReferences,
+    showArchiveCodec, freezeArchiveShow, prepareSafeArchiveRestore, stageArchiveAssets, restoreShowArchive,
     formatMMSS, sanitizeText, applyThemeToDocument,
     getSiteVersion, getLatestSiteVersion,
     getSiteUpdateStatus, checkForSiteUpdateNow, resetSiteUpdateDismissal, promptOpenTabsToRefresh

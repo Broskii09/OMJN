@@ -928,6 +928,16 @@
                     <pre class="small" id="assetInventoryStatus" role="status" aria-live="polite" style="white-space:pre-wrap; overflow-wrap:anywhere; max-height:180px; overflow:auto;">No scan performed.</pre>
                     <hr class="sep" />
 
+                    <h3 class="subhead">Portable Show Archive</h3>
+                    <div class="small" style="margin-bottom:10px;">Save the current show, settings and referenced local images and video ads in one verified .omjnshow file. Running performers restore paused; active ads return to the queue. Restore only when the current show is off air. External URLs, Soundboard media and undo history are not included.</div>
+                    <div class="row wrap" style="gap:8px;">
+                        <button class="btn small" id="btnExportShowArchive" type="button">Export Portable Show</button>
+                        <button class="btn small" id="btnImportShowArchive" type="button">Restore Portable Show</button>
+                        <input id="showArchiveFile" type="file" accept=".omjnshow,application/octet-stream" hidden />
+                    </div>
+                    <div class="small" id="showArchiveStatus" role="status" aria-live="polite" style="margin-top:8px;overflow-wrap:anywhere;">No archive operation performed.</div>
+                    <hr class="sep" />
+
                     <h3 class="subhead">Backup</h3>
                     <div class="row">
                         <button class="btn small" id="btnExportSettings">Export Settings</button>

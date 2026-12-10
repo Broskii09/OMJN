@@ -1573,3 +1573,184 @@ test.describe("OMJN Phase 3D media reference closeout",()=>{
     expect(await page.evaluate(keys=>keys.map(k=>localStorage.getItem(k)),[primary,history,marker])).toEqual(before);
   });
 });
+
+
+test.describe("OMJN Phase 3E portable show archive",()=>{
+  const primary="omjn.test.showState.v1",history="omjn.test.operator.history.v1",marker="omjn.test.operator.history.commit.v1";
+  async function active(page){await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");}
+  async function advanced(page){
+    if(!(await page.locator("#settingsModal").isVisible()))await page.locator("#btnSettings").click();
+    await page.locator('.settingsTabBtn[data-tab="advanced"]').click();
+  }
+  async function legacy(page,state){
+    await page.locator("#importFile").setInputFiles({name:"fixture.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(state))});
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().showTitle)).toBe(state.showTitle);
+  }
+  async function createFixture(page,mode="splash"){
+    await page.goto("operator.html");await active(page);
+    const state=await page.evaluate(async mode=>{
+      const s=OMJN.defaultState();s.showTitle="Archive Fixture "+mode;s.operatorPrefs.enableSponsorAdSlots=true;
+      const canvas=document.createElement("canvas");canvas.width=4;canvas.height=4;
+      const ctx=canvas.getContext("2d");ctx.fillStyle="#ff4800";ctx.fillRect(0,0,4,4);
+      const image=await new Promise(resolve=>canvas.toBlob(resolve,"image/png"));
+      for(const id of ["qa-performer","qa-sponsor","qa-graphic"])await OMJN.putAsset(id,image);
+      await OMJN.putAsset("qa-video",new Blob([new Uint8Array([1,2,3,4,5,6,7,8])],{type:"video/webm"}));
+      s.viewerPrefs.sponsorBug.uploadAssetId="qa-sponsor";s.viewerPrefs.sponsorBug.sourceType="upload";s.viewerPrefs.sponsorBug.enabled=true;
+      s.queue=[
+        {id:"qa-slot",displayName:"Archive Performer",slotTypeId:"musician",status:"QUEUED",media:{imageAssetId:"qa-performer",mediaLayout:"IMAGE_ONLY"}},
+        {id:"qa-ad-image",displayName:"Archive Graphic",slotTypeId:"ad_graphic",status:"QUEUED",ad:{kind:"graphic",source:"upload",assetId:"qa-graphic"}},
+        {id:"qa-ad-video",displayName:"Archive Video",slotTypeId:"ad_video",status:"QUEUED",ad:{kind:"video",sourceMode:"UPLOAD",assetId:"qa-video"}}
+      ];
+      if(mode==="live"){s.phase="LIVE";s.currentSlotId="qa-slot";s.timer={running:true,startedAt:Date.now()-5000,pausedAt:null,elapsedMs:1000,baseDurationMs:120000};}
+      if(mode==="ad"){s.phase="LIVE";s.currentSlotId="qa-ad-video";s.timer={running:false,startedAt:null,pausedAt:null,elapsedMs:0,baseDurationMs:0};}
+      return s;
+    },mode);
+    await legacy(page,state);return state;
+  }
+  async function exportFile(page){
+    await advanced(page);
+    const pending=page.waitForEvent("download");
+    await page.locator("#btnExportShowArchive").click();
+    const download=await pending;
+    expect(download.suggestedFilename()).toMatch(/\.omjnshow$/);
+    const stream=await download.createReadStream(),parts=[];for await(const part of stream)parts.push(part);
+    await expect(page.locator("#showArchiveStatus")).toContainText("Archive exported");
+    return Buffer.concat(parts);
+  }
+  async function restoreFile(page,bytes,approve=true){
+    await advanced(page);
+    page.once("dialog",d=>approve?d.accept():d.dismiss());
+    await page.locator("#showArchiveFile").setInputFiles({name:"fixture.omjnshow",mimeType:"application/octet-stream",buffer:bytes});
+  }
+  async function persisted(page){return page.evaluate(keys=>keys.map(k=>localStorage.getItem(k)),[primary,history,marker]);}
+  async function media(page){
+    return page.evaluate(async()=>{
+      const state=OMJN.loadState(),out={};
+      for(const ref of OMJN.mediaReferences(state)){
+        const blob=await OMJN.getAsset(ref.id);out[ref.kind]={id:ref.id,type:blob?.type||null,bytes:blob?Array.from(new Uint8Array(await blob.arrayBuffer())):null};
+      }
+      return out;
+    });
+  }
+  test("portable archive restores four media types to a fresh profile and freezes running timer",async({page,browser})=>{
+    await createFixture(page,"live");const original=await media(page),archive=await exportFile(page);
+    expect(await page.evaluate(()=>OMJN.loadState().timer.running)).toBe(true);
+    const fresh=await browser.newContext({timezoneId:"America/Chicago",acceptDownloads:true});
+    try{
+      const target=await fresh.newPage();await target.goto(new URL("operator.html",page.url()).href);await active(target);
+      expect(await target.evaluate(()=>OMJN.listAssetKeys())).toEqual([]);
+      await restoreFile(target,archive);
+      await expect(target.locator("#showArchiveStatus")).toContainText("Archive restored — 4");
+      const restored=await media(target);
+      expect(Object.keys(restored).sort()).toEqual(Object.keys(original).sort());
+      for(const kind of Object.keys(original)){
+        expect(restored[kind].id).not.toBe(original[kind].id);
+        expect(restored[kind].type).toBe(original[kind].type);
+        expect(restored[kind].bytes).toEqual(original[kind].bytes);
+      }
+      const result=await target.evaluate(()=>({state:OMJN.loadState(),elapsed:OMJN.computeTimer(OMJN.loadState()).elapsedMs}));
+      expect(result.state.phase).toBe("PAUSED");expect(result.state.timer.running).toBe(false);
+      expect(result.state.timer.startedAt).toBeNull();expect(result.elapsed).toBeGreaterThanOrEqual(6000);
+      expect(result.state.currentSlotId).toBe("qa-slot");
+      expect(JSON.parse((await persisted(target))[1])).toEqual({undo:[],redo:[]});
+      await target.reload();await active(target);
+      expect(await target.evaluate(()=>OMJN.computeTimer(OMJN.loadState()).elapsedMs)).toBe(result.elapsed);
+      expect(await media(target)).toEqual(restored);
+    }finally{await fresh.close();}
+  });
+  test("active uploaded advertisement is restored queued and never starts automatically",async({page,browser})=>{
+    await createFixture(page,"ad");const bytes=await exportFile(page);
+    const fresh=await browser.newContext({timezoneId:"America/Chicago",acceptDownloads:true});
+    try{
+      const target=await fresh.newPage();await target.goto(new URL("operator.html",page.url()).href);await active(target);
+      await restoreFile(target,bytes);await expect(target.locator("#showArchiveStatus")).toContainText("Archive restored — 4");
+      const state=await target.evaluate(()=>OMJN.loadState());
+      expect(state.phase).toBe("SPLASH");expect(state.currentSlotId).toBeNull();expect(state.timer.running).toBe(false);
+      expect(state.queue.find(x=>x.id==="qa-ad-video").status).toBe("QUEUED");
+      const restored=await media(target);expect(restored["video-ad"].bytes).toEqual([1,2,3,4,5,6,7,8]);
+    }finally{await fresh.close();}
+  });
+  test("damaged payload and canceled confirmation preserve destination state history and keys",async({page})=>{
+    await createFixture(page);const bytes=await exportFile(page);
+    const before=await persisted(page),keys=await page.evaluate(()=>OMJN.listAssetKeys());
+    const corrupt=Buffer.from(bytes);corrupt[corrupt.length-1]^=1;
+    await page.locator("#showArchiveFile").setInputFiles({name:"corrupt.omjnshow",buffer:corrupt,mimeType:"application/octet-stream"});
+    await expect(page.locator("#showArchiveStatus")).toContainText("Asset SHA-256 mismatch");
+    expect(await persisted(page)).toEqual(before);expect(await page.evaluate(()=>OMJN.listAssetKeys())).toEqual(keys);
+    await restoreFile(page,bytes,false);
+    await expect(page.locator("#showArchiveStatus")).toContainText("restoration canceled");
+    expect(await persisted(page)).toEqual(before);expect(await page.evaluate(()=>OMJN.listAssetKeys())).toEqual(keys);
+  });
+  test("archive primary save failure rolls back staged media without replacing existing show",async({page})=>{
+    await createFixture(page);const bytes=await exportFile(page);
+    const before=await persisted(page),keys=await page.evaluate(()=>OMJN.listAssetKeys());
+    await page.evaluate(key=>{
+      const original=Storage.prototype.setItem;window.__archiveOriginalSet=original;
+      Storage.prototype.setItem=function(k,v){if(k===key)throw Error("Simulated archive quota failure");return original.call(this,k,v);};
+    },primary);
+    try{
+      await restoreFile(page,bytes);await expect(page.locator("#showArchiveStatus")).toContainText("Show save failed");
+      expect(await persisted(page)).toEqual(before);
+      await expect.poll(()=>page.evaluate(()=>OMJN.listAssetKeys())).toEqual(keys);
+    }finally{await page.evaluate(()=>{Storage.prototype.setItem=window.__archiveOriginalSet;});}
+  });
+  test("insert-only IndexedDB staging aborts entire batch on collision",async({page})=>{
+    await createFixture(page);
+    const result=await page.evaluate(async()=>{
+      const old=await OMJN.getAsset("qa-video"),keys=await OMJN.listAssetKeys();let failed=false;
+      try{
+        await OMJN.stageArchiveAssets([{id:"new-asset-qa",blob:new Blob(["new"],{type:"image/png"})},{id:"qa-video",blob:new Blob(["overwrite"],{type:"video/webm"})}],OMJN.getOperatorSession(),OMJN.getCommittedRevision());
+      }catch(_){failed=true;}
+      const current=await OMJN.getAsset("qa-video");
+      return {failed,keys,after:await OMJN.listAssetKeys(),beforeBytes:Array.from(new Uint8Array(await old.arrayBuffer())),afterBytes:Array.from(new Uint8Array(await current.arrayBuffer()))};
+    });
+    expect(result.failed).toBe(true);expect(result.after).toEqual(result.keys);expect(result.afterBytes).toEqual(result.beforeBytes);
+  });
+  test("ownership loss after archive staging cannot publish or overwrite original media",async({page})=>{
+    await createFixture(page);const bytes=await exportFile(page);
+    const before=await persisted(page),keys=await page.evaluate(()=>OMJN.listAssetKeys());
+    await page.evaluate(()=>{
+      const original=OMJN.stageArchiveAssets;
+      OMJN.stageArchiveAssets=async(...args)=>{await original(...args);window.dispatchEvent(new PageTransitionEvent("pagehide",{persisted:true}));};
+    });
+    await restoreFile(page,bytes);
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    await expect(page.locator("#showArchiveStatus")).toContainText("Operator control changed");
+    expect(await persisted(page)).toEqual(before);
+    const after=await page.evaluate(()=>OMJN.listAssetKeys());
+    expect(after).toEqual(expect.arrayContaining(keys));expect(after.length).toBe(keys.length+4);
+  });
+  test("archive restoration refuses an on-air destination before staging",async({page})=>{
+    await createFixture(page,"live");const bytes=await exportFile(page);
+    const before=await persisted(page),keys=await page.evaluate(()=>OMJN.listAssetKeys());
+    await page.locator("#showArchiveFile").setInputFiles({name:"fixture.omjnshow",buffer:bytes,mimeType:"application/octet-stream"});
+    await expect(page.locator("#showArchiveStatus")).toContainText("End the current performance or ad");
+    expect(await persisted(page)).toEqual(before);expect(await page.evaluate(()=>OMJN.listAssetKeys())).toEqual(keys);
+  });
+  test("successful same-profile replacement remaps IDs and retains prior local assets",async({page})=>{
+    await createFixture(page);const bytes=await exportFile(page),keys=await page.evaluate(()=>OMJN.listAssetKeys());
+    await page.evaluate(key=>{
+      const original=Storage.prototype.setItem;window.__archiveWrites=0;
+      Storage.prototype.setItem=function(k,v){if(k===key)window.__archiveWrites++;return original.call(this,k,v);};
+    },primary);
+    await restoreFile(page,bytes);
+    await expect(page.locator("#showArchiveStatus")).toContainText("Archive restored — 4");
+    const after=await page.evaluate(()=>OMJN.listAssetKeys());
+    expect(after).toEqual(expect.arrayContaining(keys));expect(after.length).toBe(keys.length+4);
+    expect(await page.evaluate(()=>window.__archiveWrites)).toBe(1);
+    expect(JSON.parse((await persisted(page))[1])).toEqual({undo:[],redo:[]});
+  });
+  test("archive codec rejects oversized input and unsafe live state before stage",async({page})=>{
+    await createFixture(page);
+    const result=await page.evaluate(async()=>{
+      const codec=OMJN.showArchiveCodec,errors=[];
+      try{await codec.decode(new Blob(["not an archive"]));}catch(e){errors.push(e.message);}
+      const s=OMJN.loadState();s.phase="LIVE";s.currentSlotId="qa-slot";s.timer.running=true;s.timer.startedAt=Date.now();
+      const file=await codec.encode(s,id=>OMJN.getAsset(id));
+      const decoded=await codec.decode(file);
+      try{OMJN.prepareSafeArchiveRestore(decoded.state);}catch(e){errors.push(e.message);}
+      return errors;
+    });
+    expect(result[0]).toContain("Archive size");expect(result[1]).toContain("unfrozen running timer");
+  });
+});
