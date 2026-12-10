@@ -5,6 +5,8 @@
   OMJN.applyThemeToDocument(document, state);
 
   let adBlobUrl = null;
+  let adRenderGeneration = 0;
+  let adRenderKey = null;
 
   // ---- Element refs ----
   const el = {
@@ -1925,102 +1927,85 @@
   // ---- Main render (state-driven) ----
   
   // ---- Ads (Graphic + Video) ----
-  async function setAdVisible(on){
+  // Invalidate old reads and callbacks before changing the visible ad.
+  // Revoke only the URL belonging to the superseded render.
+  function clearAdMedia(){
+    ++adRenderGeneration;
+    adRenderKey = null;
+    if(el.adFail) el.adFail.style.display = "none";
+    if(el.adImg){
+      el.adImg.onload = null; el.adImg.onerror = null;
+      el.adImg.style.display = "none"; el.adImg.removeAttribute("src");
+    }
+    if(el.adVideo){
+      el.adVideo.onended = null; el.adVideo.onerror = null;
+      try{ el.adVideo.pause(); }catch(_){}
+      el.adVideo.style.display = "none";
+      el.adVideo.removeAttribute("src");
+      el.adVideo.loop = false; el.adVideo.muted = true;
+      try{ el.adVideo.load(); }catch(_){}
+    }
+    if(adBlobUrl){try{URL.revokeObjectURL(adBlobUrl);}catch(_){}adBlobUrl=null;}
+  }
+
+  function setAdVisible(on){
     if(!el.adLayer) return;
     el.adLayer.style.display = on ? "" : "none";
     el.root?.classList.toggle("isAd", !!on);
-
-    if(!on){
-      if(el.adFail) el.adFail.style.display = "none";
-
-      if(el.adImg){
-        el.adImg.style.display = "none";
-        el.adImg.removeAttribute("src");
-      }
-      if(el.adVideo){
-        try{ el.adVideo.pause(); }catch(_){}
-        el.adVideo.style.display = "none";
-        el.adVideo.removeAttribute("src");
-        el.adVideo.loop = false;
-        el.adVideo.muted = true;
-        el.adVideo.onended = null;
-      }
-
-      if(adBlobUrl){
-        try{ URL.revokeObjectURL(adBlobUrl); }catch(_){}
-        adBlobUrl = null;
-      }
-    }
+    if(!on && (adRenderKey !== null || adBlobUrl || el.adVideo?.hasAttribute("src") || el.adImg?.hasAttribute("src"))) clearAdMedia();
+    else if(!on && el.adFail) el.adFail.style.display="none";
   }
 
   async function renderAdSlot(slot){
     const ad = slot?.ad || {};
     const kind = (String(ad.kind || "").toLowerCase() === "video" || String(slot?.slotTypeId || "") === "ad_video") ? "video" : "graphic";
     const source = String(ad.source || ad.sourceMode || "").toLowerCase();
-    let src = "";
+    const url=String(ad.url||"").trim(), assetId=ad.assetId||null;
+    const key=JSON.stringify([slot?.id,kind,source,assetId,url,ad.audioOn===true]);
+    // A canonical revision may update the queue or settings without touching
+    // the active ad. Do not restart an in-flight read or playing video.
+    if(key===adRenderKey)return;
+    clearAdMedia();adRenderKey=key;
+    const generation=adRenderGeneration;
+    const current=()=>generation===adRenderGeneration&&key===adRenderKey;
+    const fail=()=>{
+      if(!current())return;
+      // Retain retry-on-next-state-update behavior for an actual load failure.
+      adRenderKey=null;
+      if(el.adFail)el.adFail.style.display="";
+    };
+    let src="";
+    if(source==="upload"&&assetId){
+      let blob=null;
+      try{blob=await OMJN.getAsset(assetId);}catch(_){}
+      if(!current())return;
+      if(blob){adBlobUrl=URL.createObjectURL(blob);src=adBlobUrl;}
+    }else src=url;
+    if(!current())return;
+    if(!src){fail();return;}
+    if(el.adFail)el.adFail.style.display="none";
 
-    if(source === "upload" && ad.assetId){
+    if(kind==="video"&&el.adVideo){
+      el.adVideo.style.display="";
+      el.adVideo.loop=false;
+      el.adVideo.muted=!(ad.audioOn===true);
+      el.adVideo.onerror=fail;
+      el.adVideo.onended=()=>{
+        if(!current())return;
+        try{OMJN.sendCommand?.("AD_ENDED",{slotId:slot?.id||null});}catch(_){}
+      };
+      el.adVideo.src=src;
+      try{el.adVideo.load();}catch(_){}
       try{
-        const blob = await OMJN.getAsset(ad.assetId);
-        if(blob){
-          if(adBlobUrl){
-            try{ URL.revokeObjectURL(adBlobUrl); }catch(_){}
-            adBlobUrl = null;
-          }
-          adBlobUrl = URL.createObjectURL(blob);
-          src = adBlobUrl;
-        }
-      }catch(_){ /* ignore */ }
-    } else {
-      src = String(ad.url || "").trim();
-    }
-
-    if(!src){
-      if(el.adFail) el.adFail.style.display = "";
+        const p=el.adVideo.play?.();
+        if(p&&typeof p.catch==="function")p.catch(fail);
+      }catch(_){fail();}
       return;
     }
-    if(el.adFail) el.adFail.style.display = "none";
-
-    // Video
-    if(kind === "video" && el.adVideo){
-      if(el.adImg){
-        el.adImg.style.display = "none";
-        el.adImg.removeAttribute("src");
-      }
-
-      el.adVideo.style.display = "";
-      el.adVideo.loop = false;
-      el.adVideo.muted = !(ad.audioOn === true);
-      el.adVideo.onerror = () => { if(el.adFail) el.adFail.style.display = ""; };
-      el.adVideo.onended = () => {
-        try{ OMJN.sendCommand?.("AD_ENDED", { slotId: slot?.id || null }); }catch(_){ }
-      };
-      el.adVideo.src = src;
-      try{ el.adVideo.load(); }catch(_){}
-      const p = el.adVideo.play?.();
-      if(p && typeof p.catch === "function") p.catch(() => {});
-      return;
-    }
-
-    // Image
-    if(el.adVideo){
-      try{ el.adVideo.pause(); }catch(_){}
-      el.adVideo.style.display = "none";
-      el.adVideo.removeAttribute("src");
-    }
-
-    if(!el.adImg) return;
-    el.adImg.style.display = "";
-
-    await new Promise((resolve) => {
-      if(!el.adImg) return resolve();
-      el.adImg.onerror = () => {
-        if(el.adFail) el.adFail.style.display = "";
-        resolve();
-      };
-      el.adImg.onload = () => resolve();
-      el.adImg.src = src;
-    });
+    if(!el.adImg)return;
+    el.adImg.style.display="";
+    el.adImg.onerror=fail;
+    el.adImg.src=src;
   }
 
 function renderStateDriven() {
