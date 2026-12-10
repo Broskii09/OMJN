@@ -3,13 +3,12 @@ name: OMJN TEST Playwright
 on:
   workflow_dispatch:
   push:
-    paths:
-      - "OMJN/TEST/**"
-      - ".github/workflows/omjn-test-playwright.yml"
   pull_request:
-    paths:
-      - "OMJN/TEST/**"
-      - ".github/workflows/omjn-test-playwright.yml"
+
+# Required checks must run on every PR, including docs-only changes.
+concurrency:
+  group: omjn-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -17,6 +16,10 @@ permissions:
 jobs:
   test:
     name: Run TEST Playwright suite
+    if: github.repository == 'Broskii09/OMJN'
+    env:
+      # Pinned migrated production baseline; changing it requires explicit review.
+      OMJN_PRODUCTION_BASELINE: b9d5d66e47f88a30617292b8aaa05b288fddcfed
     # Playwright 1.59.1 cannot install Chromium on ubuntu26.04-x64.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -28,6 +31,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -74,18 +80,36 @@ jobs:
       # No candidate is produced unless the exact checkout passes all preceding gates.
       # This workflow has no permission to publish or change repository contents.
       - name: Build and verify TEST release candidate
-        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/heads/omjn-')
         run: |
           node scripts/release.cjs build --repo "$GITHUB_WORKSPACE" --ref "$GITHUB_SHA" --out "$RUNNER_TEMP/omjn-release-$GITHUB_SHA"
           node scripts/release.cjs verify --bundle "$RUNNER_TEMP/omjn-release-$GITHUB_SHA"
           node scripts/release-smoke.cjs "$RUNNER_TEMP/omjn-release-$GITHUB_SHA"
 
+      - name: Rehearse dedicated project-site layout without publishing
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/omjn-release-$GITHUB_SHA"
+          preview="$RUNNER_TEMP/omjn-preview-$GITHUB_SHA"
+          hash=$(sha256sum "$bundle/release-manifest.json" | cut -d ' ' -f 1)
+          node scripts/native-site.cjs assemble "$GITHUB_WORKSPACE" "$OMJN_PRODUCTION_BASELINE" "$bundle" "$GITHUB_SHA" "$hash" "$preview"
+          node scripts/native-site.cjs verify "$GITHUB_WORKSPACE" "$OMJN_PRODUCTION_BASELINE" "$bundle" "$GITHUB_SHA" "$hash" "$preview"
+          node scripts/native-site-smoke.cjs "$preview"
+
       - name: Upload verified TEST release candidate
-        if: github.event_name != 'pull_request' && startsWith(github.ref, 'refs/heads/omjn-')
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: omjn-test-release-${{ github.sha }}
           path: ${{ runner.temp }}/omjn-release-${{ github.sha }}/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload review-only combined site preview
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: omjn-review-preview-${{ github.sha }}
+          path: ${{ runner.temp }}/omjn-preview-${{ github.sha }}/
           if-no-files-found: error
           retention-days: 30
 
