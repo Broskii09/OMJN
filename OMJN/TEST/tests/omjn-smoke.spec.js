@@ -644,6 +644,34 @@ test.describe("OMJN Phase 3B first ownership and transaction increment",()=>{
     expect(await saved(page)).toEqual({primary:external,history:before.history});
   });
 
+  test("failed sponsor clear retains referenced blob; successful commit performs cleanup",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await page.locator("#btnSettings").click();
+    await page.locator('.settingsTabBtn[data-tab="viewer"]').click();
+    const png=await page.evaluate(()=>{
+      const canvas=document.createElement("canvas");
+      canvas.width=4; canvas.height=4;
+      const ctx=canvas.getContext("2d");
+      ctx.fillStyle="#00c2ff";ctx.fillRect(0,0,4,4);
+      return canvas.toDataURL("image/png").split(",")[1];
+    });
+    await page.locator("#setSponsorUploadFile").setInputFiles({name:"transaction-test.png",mimeType:"image/png",buffer:Buffer.from(png,"base64")});
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().viewerPrefs.sponsorBug.uploadAssetId)).toBeTruthy();
+    const id=await page.evaluate(()=>OMJN.loadState().viewerPrefs.sponsorBug.uploadAssetId);
+    expect(await page.evaluate(async id=>!!(await OMJN.getAsset(id)),id)).toBe(true);
+    const before=await saved(page);
+    await failPrimary(page);
+    await page.locator("#btnClearSponsorUpload").click();
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    expect(await saved(page)).toEqual(before);
+    expect(await page.evaluate(async id=>!!(await OMJN.getAsset(id)),id)).toBe(true);
+    await restorePrimary(page);
+    await page.locator("#btnClearSponsorUpload").click();
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().viewerPrefs.sponsorBug.uploadAssetId)).toBeNull();
+    await expect.poll(()=>page.evaluate(async id=>!!(await OMJN.getAsset(id)),id)).toBe(false);
+  });
+
   test("unsupported Web Locks fails closed instead of permitting two writers",async ({page})=>{
     await page.addInitScript(()=>Object.defineProperty(navigator,"locks",{configurable:true,value:undefined}));
     await page.goto("operator.html");
