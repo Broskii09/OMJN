@@ -8332,6 +8332,7 @@ els.showTitle.addEventListener("input", () => {
       queueOutsideEditSave(currentEditId);
     });
     document.addEventListener("keydown", (e) => {
+      if(!OMJN.hasOperatorOwnership()) return;
       if(!editingId || !editDraft) return;
       const currentEditId = editingId;
       const target = e.target;
@@ -8351,6 +8352,7 @@ els.showTitle.addEventListener("input", () => {
       }
     }, true);
     document.addEventListener("keydown", (e) => {
+      if(!OMJN.hasOperatorOwnership()) return;
       const k = e.key;
 
       // If Timer-up modal is open, give it priority (show-critical)
