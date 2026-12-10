@@ -7939,6 +7939,7 @@ function start(){
 
   function importJSON(file){
     importShowStateFile(file).catch((err) => {
+      renderStatusBanner();
       alert("Import failed: " + (err?.message || String(err)));
     });
   }
