@@ -6606,12 +6606,16 @@ function render(options = {}){
     els.btnUndo.disabled = !undoStack.length;
     els.btnRedo.disabled = !redoStack.length;
 
+    const failedSave = options.skipNightReset && OMJN.getPersistenceStatus().save === "failed";
+    const retainedType = failedSave ? els.addType?.value : "";
+    const retainedInstrument = failedSave ? els.hbAddInstrument?.value : null;
     fillTypeSelect(els.addType, { excludeSpecial:true });
-    if(els.addType) els.addType.value = "";
+    if(els.addType) els.addType.value = retainedType || "";
     toggleCustomAddFields();
     // House Band add controls
     if(els.hbAddInstrument){
       fillHBInstrumentSelect(els.hbAddInstrument);
+      if(retainedInstrument) els.hbAddInstrument.value = retainedInstrument;
       toggleHBCustomField();
     }
 
