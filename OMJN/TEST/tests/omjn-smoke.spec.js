@@ -310,6 +310,28 @@ test.describe("OMJN Phase 3A state reliability", () => {
     expect(await page.evaluate(()=>localStorage.getItem("omjn.prod.showState.lastGood.v1"))).toBe("production-mirror-sentinel");
   });
 
+  test("unrecoverable primary survives automatic boot writes until deliberate validated import",async ({page})=>{
+    await page.goto("operator.html");
+    const good=JSON.parse((await persisted(page)).primary);
+    const corrupt='{"queue":"broken"}';
+    await page.evaluate(({keys,corrupt})=>{
+      localStorage.removeItem(keys.backup);
+      localStorage.setItem(keys.primary,corrupt);
+    },{keys,corrupt});
+    await page.reload();
+    await expect(page.locator("#statusBanner")).toContainText("Saved state invalid");
+    const blocked=await persisted(page);
+    expect(blocked.primary).toBe(corrupt);
+    expect(blocked.invalid).toBe(corrupt);
+    expect(blocked.backup).toBeNull();
+    await importSnapshot(page,good);
+    await expect(page.locator("#statusBanner")).toContainText("Invalid saved state replaced");
+    const after=await persisted(page);
+    expect(JSON.parse(after.primary).queue).toEqual(good.queue);
+    expect(after.invalid).toBe(corrupt);
+    expect(after.backup).toBe(after.primary);
+  });
+
   test("invalid import preserves live state, persisted snapshot and undo history",async ({page})=>{
     await page.goto("operator.html");
     await addPerformerFromFirstOpenSlot(page,"Keep Existing Show");
