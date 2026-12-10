@@ -1029,7 +1029,11 @@ test.describe("OMJN Phase 3B transaction UI closeout",()=>{
     await page.locator("#btnAddHBQ").click();
     await expect(page.locator("#hbAddName")).toHaveValue("");
     await expect(page.locator("#hbAddTags")).toHaveValue("");
-    await expect(page.locator("#tabHouseBand")).toContainText("Retry Band Member");
+    // The roster renders names as input values, not text nodes.
+    await expect(page.locator('#hbCat_guitar input[placeholder="Name"]')).toHaveValue("Retry Band Member");
+    const roster=await page.evaluate(()=>OMJN.loadState().houseBandQueues.guitar.filter(m=>m.name==="Retry Band Member"));
+    expect(roster).toHaveLength(1);
+    expect(roster[0].skillTags).toEqual(["jazz","harmony"]);
     await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
   });
 
