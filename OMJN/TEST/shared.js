@@ -35,9 +35,12 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
   let releaseOwnerLock = null;
   let pendingOwnerResolve = null;
   let pendingOwnerRequest = null;
+  const ownerMediaTransactions = new Set();
 
   function getOperatorOwnershipStatus(){ return operatorOwnership; }
   function hasOperatorOwnership(){ return operatorOwnership === "active"; }
+  function getOperatorSession(){ return hasOperatorOwnership() ? operatorAttempt : null; }
+  function isOperatorSession(session){ return session !== null && session === getOperatorSession(); }
 
   function requestOperatorOwnership(){
     if(hasOperatorOwnership()) return Promise.resolve(true);
@@ -79,6 +82,9 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
 
   function releaseOperatorOwnership(){
     ++operatorAttempt;
+    // Abort uncommitted media transactions before relinquishing authority.
+    for(const tx of ownerMediaTransactions){ try{ tx.abort(); }catch(_){} }
+    ownerMediaTransactions.clear();
     const unlock = releaseOwnerLock;
     const settle = pendingOwnerResolve;
     releaseOwnerLock = null;
@@ -588,6 +594,9 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
   // Cache only a validated primary string, never a default or recovered copy.
   let lastValidatedPrimaryRaw;
   let expectedPrimaryRaw;
+  let baselineOwnerSession = null;
+  let committedRevision = 0;
+  function getCommittedRevision(){ return committedRevision; }
 
   function getPersistenceStatus(){
     return { ...persistence };
@@ -876,8 +885,31 @@ if(!s.history) s.history = { undo:[], redo:[] };
     }catch(_){ return false; }
   }
 
+  // Observer reads must not rebase the active writer, even if a developer
+  // console, diagnostics or another caller asks for the latest snapshot.
+  function observeState(){
+    let raw;
+    try{
+      raw = localStorage.getItem(STORAGE_KEY);
+      if(raw === null){
+        const legacy = APP_SCOPE === "prod" ? localStorage.getItem(LEGACY_STORAGE_KEY) : null;
+        return legacy ? parseStoredState(legacy) : defaultState();
+      }
+      return parseStoredState(raw);
+    }catch(error){
+      if(typeof raw === "string" && error.code !== "UNSUPPORTED_STATE_VERSION"){
+        try{ const backup = localStorage.getItem(STATE_BACKUP_KEY); if(backup) return parseStoredState(backup); }catch(_){}
+      }
+      return defaultState();
+    }
+  }
+
   function loadState(options = {}){
-    if(options.freshOwner === true){
+    const session = getOperatorSession();
+    if(options.freshOwner !== true || session === null || session === baselineOwnerSession) return observeState();
+    baselineOwnerSession = session;
+    committedRevision = 0;
+    {
       Object.assign(persistence, {load:"initial",save:"idle",backup:"idle",invalidPreserved:false,conflict:false});
       invalidPrimaryRaw = null;
       lastValidatedPrimaryRaw = undefined;
@@ -899,6 +931,7 @@ if(!s.history) s.history = { undo:[], redo:[] };
             expectedPrimaryRaw = legacy;
           }catch(_){}
           persistence.load = "ok";
+          committedRevision = revisionOf(migrated);
           return migrated;
         }
       }
@@ -908,6 +941,7 @@ if(!s.history) s.history = { undo:[], redo:[] };
         return defaultState();
       }
       const state = parseStoredState(raw);
+      committedRevision = revisionOf(state);
       lastValidatedPrimaryRaw = raw;
       if(persistence.load === "initial" || persistence.load === "empty") persistence.load = "ok";
       return state;
@@ -923,6 +957,7 @@ if(!s.history) s.history = { undo:[], redo:[] };
           const backup = localStorage.getItem(STATE_BACKUP_KEY);
           if(backup){
             const recovered = parseStoredState(backup);
+            committedRevision = revisionOf(recovered);
             persistence.load = "recovered";
             console.warn("OMJN restored a saved backup; verify the show before continuing.");
             return recovered;
@@ -935,13 +970,19 @@ if(!s.history) s.history = { undo:[], redo:[] };
     }
   }
 
+  function revisionOf(state){
+    const revision = state?.stateRevision;
+    return Number.isSafeInteger(revision) && revision >= 0 ? revision : 0;
+  }
+
   function saveState(state, options = {}){
     let raw;
     let replacingInvalid = false;
+    const oldRevision = state?.stateRevision;
+    const hadRevision = Object.prototype.hasOwnProperty.call(state || {}, "stateRevision");
     try{
-      if(!hasOperatorOwnership()) throw new Error("Only the active Operator can save show state.");
+      if(!hasOperatorOwnership() || baselineOwnerSession !== getOperatorSession()) throw new Error("Only an initialized active Operator can save show state.");
       assertSnapshotShape(state, true);
-      raw = JSON.stringify(state);
       const currentRaw = localStorage.getItem(STORAGE_KEY);
       // Corruption can occur after boot (e.g. another tab or a storage edit).
       // Inspect changed bytes before any overwrite, without re-normalizing
@@ -971,7 +1012,12 @@ if(!s.history) s.history = { undo:[], redo:[] };
         throw new Error("Saved show changed outside this Operator. Reload before continuing.");
       }
       replacingInvalid = persistence.load === "invalid";
+      if(committedRevision >= Number.MAX_SAFE_INTEGER) throw new Error("State revision limit reached.");
+      // Imported and historical revisions never rewind the current session.
+      state.stateRevision = committedRevision + 1;
+      raw = JSON.stringify(state);
       localStorage.setItem(STORAGE_KEY, raw);
+      committedRevision = state.stateRevision;
       expectedPrimaryRaw = raw;
       persistence.conflict = false;
       lastValidatedPrimaryRaw = raw;
@@ -979,6 +1025,10 @@ if(!s.history) s.history = { undo:[], redo:[] };
       persistence.save = "ok";
       if(replacingInvalid) persistence.load = "replaced";
     }catch(error){
+      if(state && typeof state === "object"){
+        if(hadRevision) state.stateRevision = oldRevision;
+        else delete state.stateRevision;
+      }
       persistence.save = "failed";
       throw error;
     }
@@ -1515,38 +1565,53 @@ function houseBandActiveMembersByCategory(state){
     });
   }
 
-  async function putAsset(assetId, blob){
-    if(!hasOperatorOwnership()) throw new Error("Only the active Operator can write media.");
+  async function writeAsset(assetId, blob, remove, session){
+    if(!isOperatorSession(session)) throw new Error("Operator control ended before media operation.");
     const db = await openAssetDB();
-    if(!hasOperatorOwnership()) { db.close(); throw new Error("Operator control ended before media write."); }
+    if(!isOperatorSession(session)){ db.close(); throw new Error("Operator control ended before media operation."); }
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(ASSET_DB.store, "readwrite");
-      tx.objectStore(ASSET_DB.store).put(blob, assetId);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => reject(tx.error);
+      let tx;
+      try{
+        tx = db.transaction(ASSET_DB.store, "readwrite");
+        ownerMediaTransactions.add(tx);
+        const finish = error => {
+          ownerMediaTransactions.delete(tx);
+          db.close();
+          if(error) reject(error);
+          else if(!isOperatorSession(session)) reject(new Error("Operator control ended during media operation."));
+          else resolve(true);
+        };
+        tx.oncomplete = () => finish(null);
+        tx.onabort = () => finish(tx.error || new Error("Media transaction aborted."));
+        // The transaction abort handler owns cleanup for request errors.
+        if(remove) tx.objectStore(ASSET_DB.store).delete(assetId);
+        else tx.objectStore(ASSET_DB.store).put(blob, assetId);
+      }catch(error){
+        if(tx){ ownerMediaTransactions.delete(tx); try{tx.abort();}catch(_){} }
+        db.close();
+        reject(error);
+      }
     });
+  }
+
+  function putAsset(assetId, blob, session = getOperatorSession()){
+    return writeAsset(assetId, blob, false, session);
   }
 
   async function getAsset(assetId){
     const db = await openAssetDB();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(ASSET_DB.store, "readonly");
-      const req = tx.objectStore(ASSET_DB.store).get(assetId);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(req.error);
+      try{
+        const tx = db.transaction(ASSET_DB.store, "readonly");
+        const req = tx.objectStore(ASSET_DB.store).get(assetId);
+        tx.oncomplete = () => { db.close(); resolve(req.result || null); };
+        tx.onabort = () => { db.close(); reject(tx.error || new Error("Media read aborted.")); };
+      }catch(error){ db.close(); reject(error); }
     });
   }
 
-  async function deleteAsset(assetId){
-    if(!hasOperatorOwnership()) throw new Error("Only the active Operator can delete media.");
-    const db = await openAssetDB();
-    if(!hasOperatorOwnership()) { db.close(); throw new Error("Operator control ended before media deletion."); }
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(ASSET_DB.store, "readwrite");
-      tx.objectStore(ASSET_DB.store).delete(assetId);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => reject(tx.error);
-    });
+  function deleteAsset(assetId, session = getOperatorSession()){
+    return writeAsset(assetId, null, true, session);
   }
 
   // ---- Image compression (client-side) ----
@@ -1846,6 +1911,7 @@ async function loadBitmapFromFile(f){
     uid, defaultState, loadState, saveState, publish, subscribe, sendCommand, subscribeCommand,
     prepareImportedState, getPersistenceStatus,
     requestOperatorOwnership, releaseOperatorOwnership, hasOperatorOwnership, getOperatorOwnershipStatus,
+    getOperatorSession, isOperatorSession, getCommittedRevision,
     getSlotType, effectiveMinutes, getSlotOriginalScheduledDurationMs, getSlotScheduleAdjustmentMs, getSlotEffectiveScheduledDurationMs, displaySlotTypeLabel, normalizeSlot,
     // House Band
     houseBandInstrumentOptions, houseBandCategories,
