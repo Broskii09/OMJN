@@ -170,3 +170,35 @@ test("release commands reject former shared repository and mismatched push remot
   assert.throws(()=>stage(f.bundle,f.repo,"test",f.ref,f.ref,f.result.manifestSha256),/Dedicated OMJN origin/);
   assert.equal(git(f.repo,"status","--porcelain"),"");
 });
+
+
+test("native site assembly preserves production bytes and marker separately from TEST, and detects tampering",t=>{
+  const {assemble,verifySite}=require("./native-site.cjs");
+  const f=fixture(t);
+  for(const name of REQUIRED){
+    if(name==="operator.js") continue;
+    f.put("OMJN/"+name,fs.readFileSync(path.join(f.bundle,name)));
+  }
+  f.put("OMJN/assets/sponsor.png",Buffer.from([5,6,7,8]));
+  const legacy=JSON.stringify({environment:"prod",version:"legacy-production",updatedAt:"2026-04-10T20:07:34-05:00"});
+  f.put("OMJN/site-version.json",legacy);
+  git(f.repo,"add",".");git(f.repo,"commit","-m","Production baseline fixture");
+  const prodRef=git(f.repo,"rev-parse","HEAD");
+  const out=path.join(f.temp,"combined");
+  const hash=f.result.manifestSha256;
+  assert.throws(()=>assemble(f.repo,prodRef,f.bundle,f.ref,"0".repeat(64),out),/approval identity mismatch/);
+  assert.throws(()=>assemble(f.repo,prodRef,f.bundle,f.ref,hash,path.join(f.repo,"combined")),/outside repository/);
+  const report=assemble(f.repo,prodRef,f.bundle,f.ref,hash,out);
+  assert.equal(report.production.sourceCommit,prodRef);
+  assert.equal(report.test.sourceCommit,f.ref);
+  assert.equal(report.purpose,"review-only-not-approved-for-publishing");
+  const site=path.join(out,"site");
+  assert.equal(fs.readFileSync(path.join(site,"operator.js"),"utf8"),"production sentinel");
+  assert.equal(fs.readFileSync(path.join(site,"site-version.json"),"utf8"),legacy);
+  assert.equal(fs.readFileSync(path.join(site,"TEST/operator.js"),"utf8"),"fixture operator.js");
+  assert.equal(fs.existsSync(path.join(site,"RayLeos")),false);
+  assert.equal(fs.existsSync(path.join(site,"TEST/package.json")),false);
+  assert.deepEqual(verifySite(f.repo,prodRef,f.bundle,f.ref,hash,out),report);
+  fs.writeFileSync(path.join(site,"TEST/operator.js"),"changed");
+  assert.throws(()=>verifySite(f.repo,prodRef,f.bundle,f.ref,hash,out),/path\/byte mismatch/);
+});
