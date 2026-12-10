@@ -1,5 +1,44 @@
 /* Operator UI + actions */
-(() => {
+(async () => {
+  // Pending/standby Operators retain the display but cannot interact with
+  // its editing controls. The existing active layout is unchanged.
+  const ownershipTargets = [...document.body.children].filter(el =>
+    el.tagName !== "SCRIPT" && !el.classList.contains("omjnRefreshPrompt")
+  ).map(el => ({el, originallyInert:el.inert}));
+  const ownershipPanel = document.createElement("aside");
+  ownershipPanel.id = "operatorOwnershipPanel";
+  ownershipPanel.setAttribute("aria-label","Operator control");
+  ownershipPanel.style.cssText = "position:fixed;z-index:100001;top:12px;left:50%;transform:translateX(-50%);width:min(620px,calc(100% - 24px));padding:14px;box-sizing:border-box;border:1px solid #d4a64a;border-radius:12px;background:#0f2140;color:#e7eefb;box-shadow:0 4px 24px #0008";
+  const ownershipText = document.createElement("div");
+  ownershipText.id = "operatorOwnershipMessage";
+  ownershipText.setAttribute("role","status");
+  ownershipText.setAttribute("aria-live","polite");
+  const ownershipButton = document.createElement("button");
+  ownershipButton.id = "btnAcquireOperator";
+  ownershipButton.type = "button";
+  ownershipButton.className = "btn small accent";
+  ownershipButton.textContent = "Take control";
+  ownershipButton.style.marginTop = "8px";
+  ownershipPanel.append(ownershipText, ownershipButton);
+  document.body.prepend(ownershipPanel);
+  function renderOwnership(){
+    const status = OMJN.getOperatorOwnershipStatus();
+    const active = status === "active";
+    document.body.dataset.operatorOwnership = status;
+    for(const {el,originallyInert} of ownershipTargets) el.inert = !active || originallyInert;
+    ownershipPanel.hidden = active;
+    ownershipButton.disabled = status === "pending" || status === "unsupported";
+    ownershipText.textContent = status === "unsupported"
+      ? "Read-only — this browser does not support secure Operator locking. Use a supported browser over HTTPS or localhost."
+      : status === "pending" || status === "idle"
+        ? "Checking for an active Operator…"
+        : status === "error"
+          ? "Read-only — Operator control could not be acquired. Retry when ready."
+          : "Read-only — another Operator may be active. Close the controlling Operator, then choose Take control.";
+  }
+  const firstRequest = OMJN.requestOperatorOwnership();
+  renderOwnership();
+  await firstRequest;
   let state = OMJN.loadState();
 
 // Ads (Graphic + Video)
@@ -439,6 +478,7 @@ setBgColor: document.getElementById("setBgColor"),
     }catch(_){}
   }
   function saveHistory(){
+    if(!OMJN.hasOperatorOwnership()) return;
     try{
       localStorage.setItem(HISTORY_KEY, JSON.stringify({ undo: undoStack.slice(-HISTORY_LIMIT), redo: redoStack.slice(-HISTORY_LIMIT) }));
     }catch(_){}
@@ -452,30 +492,34 @@ setBgColor: document.getElementById("setBgColor"),
     }catch(_){}
   }
   function applyHistory(nextJson, direction){
+    if(!OMJN.hasOperatorOwnership()) return false;
     try{
-      isApplyingHistory = true;
-      if(direction === "undo") redoStack.push(JSON.stringify(state));
-      if(direction === "redo") undoStack.push(JSON.stringify(state));
-      if(redoStack.length > HISTORY_LIMIT) redoStack = redoStack.slice(-HISTORY_LIMIT);
-      if(undoStack.length > HISTORY_LIMIT) undoStack = undoStack.slice(-HISTORY_LIMIT);
       const next = JSON.parse(nextJson);
-      setState(next);
-      saveHistory();
+      const previousJson = JSON.stringify(state);
+      isApplyingHistory = true;
+      return setState(next, { afterCommit:() => {
+        if(direction === "undo"){ undoStack.pop(); redoStack.push(previousJson); }
+        if(direction === "redo"){ redoStack.pop(); undoStack.push(previousJson); }
+        undoStack = undoStack.slice(-HISTORY_LIMIT);
+        redoStack = redoStack.slice(-HISTORY_LIMIT);
+        saveHistory();
+      }});
+    }catch(error){
+      console.warn("History entry could not be restored:", error);
+      return false;
     }finally{
       isApplyingHistory = false;
     }
   }
   function undo(){
-    if(!undoStack.length) return;
+    if(!OMJN.hasOperatorOwnership() || !undoStack.length) return;
     hideQueueUndoNotice();
-    const prev = undoStack.pop();
-    applyHistory(prev, "undo");
+    return applyHistory(undoStack[undoStack.length-1], "undo");
   }
   function redo(){
-    if(!redoStack.length) return;
+    if(!OMJN.hasOperatorOwnership() || !redoStack.length) return;
     hideQueueUndoNotice();
-    const next = redoStack.pop();
-    applyHistory(next, "redo");
+    return applyHistory(redoStack[redoStack.length-1], "redo");
   }
 
   function hideQueueUndoNotice(){
@@ -717,14 +761,14 @@ setBgColor: document.getElementById("setBgColor"),
   }
 
   function maybeResetLastCallNightBoundary(nowMs = getLastCallNowMs()){
+    if(!OMJN.hasOperatorOwnership() || OMJN.getPersistenceStatus().load === "invalid" || OMJN.getPersistenceStatus().conflict) return false;
     const currentKey = getLastCallNightKey(nowMs);
     const lastCall = ensureOperatorPrefs(state).lastCall;
     if(String(lastCall.runtimeNightKey || "") === currentKey) return false;
-    updateState(s => {
+    return updateState(s => {
       const nextLastCall = ensureOperatorPrefs(s).lastCall;
       resetLastCallNightState(nextLastCall, currentKey);
     }, { recordHistory:false });
-    return true;
   }
 
   function getLastCallReminderInfo(sourceState = state, nowMs = getLastCallNowMs()){
@@ -1966,18 +2010,22 @@ setBgColor: document.getElementById("setBgColor"),
   }
 
 
-  function publish(options){
-    return OMJN.publish(state, options);
-  }
-
-  function setState(next, options){
+  function setState(next, options = {}){
+    if(!OMJN.hasOperatorOwnership()) return false;
     OMJN.ensureHouseBandQueues(next);
     normalizeQueueSpecialSlots(next);
-
+    // Commit first. No local adoption, history mutation or irreversible
+    // post-commit cleanup until the primary storage write succeeds.
+    if(!OMJN.publish(next, options)){
+      render({skipNightReset:true});
+      return false;
+    }
+    if(options.recordHistory && !isApplyingHistory) pushUndoSnapshot();
     state = next;
+    if(typeof options.afterCommit === "function") options.afterCommit();
     OMJN.applyThemeToDocument(document, state);
-    publish(options);
     render();
+    return true;
   }
 
   function cloneState(obj){
@@ -1989,17 +2037,22 @@ setBgColor: document.getElementById("setBgColor"),
   }
 
   function updateState(mutator, opts={}){
+    if(!OMJN.hasOperatorOwnership()) return false;
     const recordHistory = opts.recordHistory !== false;
     if(recordHistory && !opts.preserveUndoNotice) hideQueueUndoNotice();
-    if(recordHistory && !isApplyingHistory) pushUndoSnapshot();
     const s = cloneState(state);
     OMJN.ensureHouseBandQueues(s);
     // Ensure performer queue exists so mutators can push safely
     if(!Array.isArray(s.queue)) s.queue = [];
-    mutator(s);
+    const effects = [];
+    mutator(s, effect => effects.push(effect));
     normalizeQueueSpecialSlots(s);
     normalizePerformerQueue(s);
-    setState(s);
+    return setState(s, {recordHistory, afterCommit:()=>{
+      for(const effect of effects){
+        try{ effect(); }catch(error){ console.warn("Post-commit cleanup failed:", error); }
+      }
+    }});
   }
 
   
@@ -2370,6 +2423,7 @@ function escapeHtml(s){
   }
 
   function syncCrowdAutoHide(){
+    if(!OMJN.hasOperatorOwnership()){ clearCrowdAutoHide(); lastCrowdAutoKey = null; return; }
     const cfg = getCrowdCfg(state);
     const p = getActiveCrowdPreset(cfg);
     const key = JSON.stringify({
@@ -3638,14 +3692,14 @@ function escapeHtml(s){
       if(!blob) return;
       const assetId = OMJN.uid("sponsor");
       await OMJN.putAsset(assetId, blob);
-      updateState(s => {
+      updateState((s, afterCommit) => {
         ensureSponsorBugDefaults(s);
         const sb = s.viewerPrefs.sponsorBug;
         // Best-effort cleanup of prior upload
         if(sb.uploadAssetId && sb.uploadAssetId !== assetId){
           const old = sb.uploadAssetId;
           delete s.assetsIndex[old];
-          OMJN.deleteAsset(old).catch(() => {});
+          afterCommit(() => OMJN.deleteAsset(old).catch(() => {}));
         }
         s.assetsIndex[assetId] = meta;
         sb.uploadAssetId = assetId;
@@ -3692,14 +3746,14 @@ function escapeHtml(s){
     }
     if(els.btnClearSponsorUpload){
       els.btnClearSponsorUpload.addEventListener("click", () => {
-        updateState(s => {
+        updateState((s, afterCommit) => {
           ensureSponsorBugDefaults(s);
           const sb = s.viewerPrefs.sponsorBug;
           if(sb.uploadAssetId){
             const old = sb.uploadAssetId;
             sb.uploadAssetId = null;
             delete s.assetsIndex[old];
-            OMJN.deleteAsset(old).catch(() => {});
+            afterCommit(() => OMJN.deleteAsset(old).catch(() => {}));
           }
         }, { recordHistory:false });
         updateSponsorPreviewAndStatus().catch(() => {});
@@ -5557,7 +5611,7 @@ function getDragAfterElement(container, y){
     );
     if(!ok) return;
 
-    updateState(s => {
+    updateState((s, afterCommit) => {
       const idx = s.queue.findIndex(x=>x.id===slotId);
       if(idx < 0) return;
       const target = s.queue[idx];
@@ -5577,7 +5631,7 @@ function getDragAfterElement(container, y){
           const stillUsed = s.queue.some(x => x?.media?.imageAssetId === assetId);
           if(!stillUsed){
             delete s.assetsIndex[assetId];
-            OMJN.deleteAsset(assetId).catch(()=>{});
+            afterCommit(() => OMJN.deleteAsset(assetId).catch(()=>{}));
           }
         }
         return;
@@ -5942,6 +5996,7 @@ function renderKPIs(nowMs = Date.now()){
     els.statusBanner.appendChild(mk(`Viewer: ${viewerOk ? "Connected" : "Not detected"}`, viewerOk ? "good" : "bad"));
     const persistence = OMJN.getPersistenceStatus();
     els.statusBanner.appendChild(mk(persistence.save === "failed" ? "SAVE FAILED — changes not persisted" : savedText, persistence.save === "failed" ? "bad" : ""));
+    if(persistence.conflict) els.statusBanner.appendChild(mk("Saved show changed outside this Operator — reload before continuing", "bad"));
     if(persistence.load === "recovered") els.statusBanner.appendChild(mk("Recovered saved backup — verify queue and timer", "warn"));
     if(persistence.load === "invalid") els.statusBanner.appendChild(mk(persistence.invalidPreserved ? "Saved state invalid — original preserved; reset or import to continue" : "Saved state unavailable — check before continuing", "bad"));
     if(persistence.load === "replaced") els.statusBanner.appendChild(mk("Invalid saved state replaced — original preserved", "warn"));
@@ -6418,9 +6473,9 @@ function renderTimerLine(){
   }
 
 
-function render(){
+function render(options = {}){
     const lastCallNow = getLastCallNowMs();
-    if(maybeResetLastCallNightBoundary(lastCallNow)) return;
+    if(!options.skipNightReset && maybeResetLastCallNightBoundary(lastCallNow)) return;
     sortPaperQueue(state);
     // sync header inputs
     els.showTitle.value = state.showTitle || "";
@@ -7833,6 +7888,7 @@ function start(){
   }
 
   function resetShow(){
+    if(!OMJN.hasOperatorOwnership()) return;
     const ok = confirm("Start a new show? This clears the queue (images stay in local storage unless you clear browser data).");
     if(!ok) return;
     const fresh = OMJN.defaultState();
@@ -7850,8 +7906,7 @@ function start(){
     }
     // preserve show title
     fresh.showTitle = state.showTitle || fresh.showTitle;
-    setState(fresh, {replaceInvalid:true});
-    selectedId = null;
+    if(setState(fresh, {replaceInvalid:true})) selectedId = null;
   }
 
   async function handleImageUpload(file, slotIdOverride){
@@ -7883,7 +7938,7 @@ function start(){
   function clearImage(slotIdOverride){
     const targetId = slotIdOverride || selectedId;
     if(!targetId) return;
-    updateState(s => {
+    updateState((s, afterCommit) => {
       const slot = s.queue.find(x=>x.id===targetId);
       if(!slot?.media?.imageAssetId) return;
       const assetId = slot.media.imageAssetId;
@@ -7891,7 +7946,7 @@ function start(){
 
       delete s.assetsIndex[assetId];
       // async delete in background (best-effort)
-      OMJN.deleteAsset(assetId).catch(()=>{});
+      afterCommit(() => OMJN.deleteAsset(assetId).catch(()=>{}));
     });
   }
 
@@ -7917,7 +7972,9 @@ function start(){
   }
 
   async function importShowStateFile(file){
+    if(!OMJN.hasOperatorOwnership()) throw new Error("Only the active Operator may import a show.");
     const text = await file.text();
+    if(!OMJN.hasOperatorOwnership()) throw new Error("Operator control ended during import.");
     const parsed = OMJN.prepareImportedState(JSON.parse(text));
     OMJN.ensureHouseBandQueues(parsed);
     normalizeQueueSpecialSlots(parsed);
@@ -8391,6 +8448,9 @@ els.showTitle.addEventListener("input", () => {
 
   // Subscribe to changes from other tabs (in case operator is duplicated)
   OMJN.subscribe((s) => {
+    // Active owner never adopts an unsolicited external snapshot. A changed
+    // persisted primary is rejected at commit; standby follows the display.
+    if(OMJN.hasOperatorOwnership()) return;
     OMJN.ensureHouseBandQueues(s);
     normalizeQueueSpecialSlots(s);
     state = s;
@@ -8399,6 +8459,7 @@ els.showTitle.addEventListener("input", () => {
   });
 
   function runOperatorCommand(cmd, payload = {}){
+    if(!OMJN.hasOperatorOwnership()) return;
     if(cmd === "AD_ENDED"){
       const slotId = payload?.slotId || null;
       if(!slotId) return;
@@ -8453,8 +8514,36 @@ els.showTitle.addEventListener("input", () => {
     });
   }
 
-    loadHistory();
-// Boot
+  // Boot only after the initial lock result. On explicit takeover read the
+  // canonical primary and history again before enabling any editing.
+  async function acquireControl(){
+    if(OMJN.hasOperatorOwnership()) return;
+    const request = OMJN.requestOperatorOwnership();
+    renderOwnership();
+    const active = await request;
+    if(active){
+      state = OMJN.loadState({freshOwner:true});
+      undoStack = [];
+      redoStack = [];
+      loadHistory();
+      OMJN.ensureHouseBandQueues(state);
+      normalizeQueueSpecialSlots(state);
+      OMJN.applyThemeToDocument(document, state);
+      lastCrowdAutoKey = null;
+      render();
+    }
+    renderOwnership();
+  }
+  ownershipButton.addEventListener("click", () => { void acquireControl(); });
+  window.addEventListener("pagehide", () => { clearCrowdAutoHide(); renderOwnership(); });
+  window.addEventListener("pageshow", event => { if(event.persisted) void acquireControl(); });
+  loadHistory();
   bind();
   render();
-})();
+  renderOwnership();
+})().catch(error => {
+  OMJN.releaseOperatorOwnership();
+  console.error("Operator initialization failed:", error);
+  const message = document.getElementById("operatorOwnershipMessage");
+  if(message) message.textContent = "Operator initialization failed. Reload before continuing.";
+});
