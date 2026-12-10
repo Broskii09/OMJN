@@ -526,3 +526,131 @@ test.describe("OMJN Phase 3A state reliability", () => {
     expect(await page.evaluate(()=>OMJN.loadState().timer.baseDurationMs)).toBe(before+60000);
   });
 });
+
+test.describe("OMJN Phase 3B first ownership and transaction increment",()=>{
+  const primary="omjn.test.showState.v1";
+  const history="omjn.test.operator.history.v1";
+  async function active(page){
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+  }
+  async function saved(page){
+    return page.evaluate(({primary,history})=>({primary:localStorage.getItem(primary),history:localStorage.getItem(history)}),{primary,history});
+  }
+  async function failPrimary(page){
+    await page.evaluate(key=>{
+      window.__omjnOriginalSetItem=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){
+        if(k===key)throw new DOMException("Simulated primary failure","QuotaExceededError");
+        return window.__omjnOriginalSetItem.call(this,k,v);
+      };
+    },primary);
+  }
+  async function restorePrimary(page){
+    await page.evaluate(()=>{Storage.prototype.setItem=window.__omjnOriginalSetItem;});
+  }
+
+  test("duplicate Operator stays read-only, remote command executes once, explicit takeover retains show",async ({page,context})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Exclusive Operator Test");
+    await startNextPerformer(page);
+    const before=await page.evaluate(()=>OMJN.loadState().timer.baseDurationMs);
+    const other=await context.newPage();
+    await other.goto("operator.html");
+    await expect(other.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    await expect(other.locator("#operatorOwnershipMessage")).toContainText("Read-only");
+    expect(await other.locator("body > .container").evaluate(el=>el.inert)).toBe(true);
+    expect(await other.evaluate(()=>OMJN.publish(OMJN.defaultState()))).toBe(false);
+    await other.locator("#btnAcquireOperator").click();
+    await expect(other.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    const viewer=await openViewerPage(context,[]);
+    await viewer.evaluate(()=>OMJN.sendCommand("OPERATOR_ADD_SECONDS",{deltaSec:30}));
+    await expect.poll(()=>viewer.evaluate(()=>OMJN.loadState().timer.baseDurationMs)).toBe(before+30000);
+    await page.waitForTimeout(350);
+    expect(await page.evaluate(()=>OMJN.loadState().timer.baseDurationMs)).toBe(before+30000);
+    const current=await page.evaluate(()=>OMJN.loadState().currentSlotId);
+    await page.close();
+    await other.locator("#btnAcquireOperator").click();
+    await active(other);
+    expect(await other.locator("body > .container").evaluate(el=>el.inert)).toBe(false);
+    const after=await other.evaluate(()=>OMJN.loadState());
+    expect(after.currentSlotId).toBe(current);
+    expect(after.timer.baseDurationMs).toBe(before+30000);
+    await other.locator("#btnPauseResume").click();
+    await expect(other.locator("#statusBanner")).toContainText("Phase: PAUSED");
+    await expect(viewer.locator("#root")).toHaveClass(/isLive/);
+    expect(await viewer.evaluate(()=>OMJN.loadState().phase)).toBe("PAUSED");
+  });
+
+  test("failed ordinary save retains committed phase and history; retry commits once",async ({page,context})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Transactional Pause Test");
+    await startNextPerformer(page);
+    const viewer=await openViewerPage(context,[]);
+    const before=await saved(page);
+    await failPrimary(page);
+    await page.locator("#btnPauseResume").click();
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    await expect(page.locator("#statusBanner")).toContainText("Phase: LIVE");
+    await expect(page.locator("#btnPauseResumeLabel")).toHaveText("Pause");
+    expect(await saved(page)).toEqual(before);
+    expect(await viewer.evaluate(()=>OMJN.loadState().phase)).toBe("LIVE");
+    await restorePrimary(page);
+    await page.locator("#btnPauseResume").click();
+    await expect(page.locator("#statusBanner")).toContainText("Phase: PAUSED");
+    await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
+    const after=await saved(page);
+    expect(JSON.parse(after.primary).phase).toBe("PAUSED");
+    expect(JSON.parse(after.history).undo.length).toBe(JSON.parse(before.history).undo.length+1);
+  });
+
+  test("undo and redo do not consume history entries when primary save fails",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"History A");
+    await addPerformerFromFirstOpenSlot(page,"History B");
+    const before=await saved(page);
+    await failPrimary(page);
+    await page.locator("#btnUndo").click();
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    await expect(page.locator(".queueItem").filter({hasText:"History B"})).toBeVisible();
+    expect(await saved(page)).toEqual(before);
+    await restorePrimary(page);
+    await page.locator("#btnUndo").click();
+    await expect(page.locator(".queueItem").filter({hasText:"History B"})).toHaveCount(0);
+    const undone=await saved(page);
+    await failPrimary(page);
+    await page.locator("#btnRedo").click();
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    await expect(page.locator(".queueItem").filter({hasText:"History B"})).toHaveCount(0);
+    expect(await saved(page)).toEqual(undone);
+    await restorePrimary(page);
+    await page.locator("#btnRedo").click();
+    await expect(page.locator(".queueItem").filter({hasText:"History B"})).toBeVisible();
+  });
+
+  test("out-of-band primary change rejects stale Operator transaction without overwriting it",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Conflict Test");
+    await startNextPerformer(page);
+    const before=await saved(page);
+    const external=JSON.stringify({...JSON.parse(before.primary),showTitle:"External saved revision"});
+    await page.evaluate(({key,raw})=>localStorage.setItem(key,raw),{key:primary,raw:external});
+    await page.locator("#btnPauseResume").click();
+    await expect(page.locator("#statusBanner")).toContainText("Saved show changed outside this Operator");
+    await expect(page.locator("#statusBanner")).toContainText("Phase: LIVE");
+    expect(await saved(page)).toEqual({primary:external,history:before.history});
+  });
+
+  test("unsupported Web Locks fails closed instead of permitting two writers",async ({page})=>{
+    await page.addInitScript(()=>Object.defineProperty(navigator,"locks",{configurable:true,value:undefined}));
+    await page.goto("operator.html");
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","unsupported");
+    await expect(page.locator("#operatorOwnershipMessage")).toContainText("does not support secure Operator locking");
+    expect(await page.locator("body > .container").evaluate(el=>el.inert)).toBe(true);
+    expect(await page.evaluate(()=>OMJN.publish(OMJN.defaultState()))).toBe(false);
+    expect((await saved(page)).primary).toBeNull();
+  });
+});
