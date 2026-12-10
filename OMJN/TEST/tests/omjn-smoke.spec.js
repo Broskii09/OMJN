@@ -312,7 +312,13 @@ test.describe("OMJN Phase 3A state reliability", () => {
 
   test("unrecoverable primary survives automatic boot writes until deliberate validated import",async ({page})=>{
     await page.goto("operator.html");
-    const good=JSON.parse((await persisted(page)).primary);
+    // Initial boot need not persist anything. Seed a real saved show first.
+    await addPerformerFromFirstOpenSlot(page,"Explicit Recovery Test");
+    const saved=await persisted(page);
+    expect(saved.primary).not.toBeNull();
+    const good=JSON.parse(saved.primary);
+    expect(good.queue.some(slot=>slot.displayName==="Explicit Recovery Test")).toBe(true);
+    const expectedQueue=await page.evaluate(value=>OMJN.prepareImportedState(value).queue,good);
     const corrupt='{"queue":"broken"}';
     await page.evaluate(({keys,corrupt})=>{
       localStorage.removeItem(keys.backup);
@@ -324,12 +330,101 @@ test.describe("OMJN Phase 3A state reliability", () => {
     expect(blocked.primary).toBe(corrupt);
     expect(blocked.invalid).toBe(corrupt);
     expect(blocked.backup).toBeNull();
+    expect(await page.evaluate(()=>OMJN.publish(OMJN.defaultState()))).toBe(false);
+    expect((await persisted(page)).primary).toBe(corrupt);
     await importSnapshot(page,good);
     await expect(page.locator("#statusBanner")).toContainText("Invalid saved state replaced");
     const after=await persisted(page);
-    expect(JSON.parse(after.primary).queue).toEqual(good.queue);
+    expect(JSON.parse(after.primary).queue).toEqual(expectedQueue);
     expect(after.invalid).toBe(corrupt);
     expect(after.backup).toBe(after.primary);
+  });
+
+  test("late primary corruption cannot be overwritten by an ordinary save",async ({page})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Late Corruption Test");
+    const before=await persisted(page);
+    const corrupt='{"queue":[null]}';
+    const result=await page.evaluate(({key,corrupt})=>{
+      const candidate=OMJN.loadState();
+      localStorage.setItem(key,corrupt);
+      candidate.showTitle="Uncommitted";
+      return {saved:OMJN.publish(candidate),status:OMJN.getPersistenceStatus()};
+    },{key:keys.primary,corrupt});
+    expect(result.saved).toBe(false);
+    expect(result.status.load).toBe("invalid");
+    expect(result.status.save).toBe("failed");
+    const after=await persisted(page);
+    expect(after.primary).toBe(corrupt);
+    expect(after.invalid).toBe(corrupt);
+    expect(after.backup).toBe(before.backup);
+  });
+
+  test("empty primary is corrupt, not an absent show; mirror can recover it",async ({page})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Empty Record Recovery");
+    const before=await persisted(page);
+    await page.evaluate(key=>localStorage.setItem(key,""),keys.primary);
+    await page.reload();
+    await expect(page.locator("#statusBanner")).toContainText("Recovered saved backup");
+    await expect(page.locator(".queueItem").filter({hasText:"Empty Record Recovery"})).toBeVisible();
+    expect((await persisted(page)).invalid).toBe("");
+    expect((await persisted(page)).backup).toBe(before.backup);
+  });
+
+  test("future schema remains intact even when an older usable mirror exists",async ({page})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Prior Schema Mirror");
+    const before=await persisted(page);
+    const future=JSON.stringify({...JSON.parse(before.primary),version:999});
+    await page.evaluate(({key,future})=>localStorage.setItem(key,future),{key:keys.primary,future});
+    await page.reload();
+    await expect(page.locator("#statusBanner")).toContainText("Saved state invalid");
+    expect(await page.evaluate(()=>OMJN.publish(OMJN.defaultState()))).toBe(false);
+    const after=await persisted(page);
+    expect(after.primary).toBe(future);
+    expect(after.invalid).toBe(future);
+    expect(after.backup).toBe(before.backup);
+  });
+
+  test("optional mirror failure does not misreport a successful primary save",async ({page})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Before Mirror Failure");
+    const before=await persisted(page);
+    await page.evaluate(key=>{
+      const original=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){
+        if(k===key)throw new DOMException("Simulated mirror quota","QuotaExceededError");
+        return original.call(this,k,v);
+      };
+    },keys.backup);
+    await addPerformerFromFirstOpenSlot(page,"After Mirror Failure");
+    await expect(page.locator("#statusBanner")).toContainText("Recovery backup not updated");
+    await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
+    const after=await persisted(page);
+    expect(JSON.parse(after.primary).queue.some(s=>s.displayName==="After Mirror Failure")).toBe(true);
+    expect(after.backup).toBe(before.backup);
+  });
+
+  test("failed initial storage read cannot cause a later default-state overwrite",async ({page})=>{
+    await page.goto("operator.html");
+    await addPerformerFromFirstOpenSlot(page,"Retain After Read Failure");
+    const before=await persisted(page);
+    await page.addInitScript(key=>{
+      const original=Storage.prototype.getItem;
+      let failed=false;
+      Storage.prototype.getItem=function(k){
+        if(k===key&&!failed){
+          failed=true;
+          throw new DOMException("Simulated initial read failure","SecurityError");
+        }
+        return original.call(this,k);
+      };
+    },keys.primary);
+    await page.reload();
+    await expect(page.locator("#statusBanner")).toContainText("Saved state unavailable");
+    expect(await page.evaluate(()=>OMJN.publish(OMJN.defaultState()))).toBe(false);
+    expect(await persisted(page)).toEqual(before);
   });
 
   test("invalid import preserves live state, persisted snapshot and undo history",async ({page})=>{
