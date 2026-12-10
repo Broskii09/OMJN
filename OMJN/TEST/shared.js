@@ -601,6 +601,7 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
   let baselineOwnerSession = null;
   let committedRevision = 0;
   let committedLineage = null;
+  let saveAttemptCount = 0;
   function getCommittedRevision(){ return committedRevision; }
   // A lightweight identity for pairing history with the exact primary bytes.
   // This is an accidental-mismatch detector, not a cryptographic signature.
@@ -1006,6 +1007,7 @@ if(!s.history) s.history = { undo:[], redo:[] };
   }
 
   function saveState(state, options = {}){
+    saveAttemptCount++;
     let raw;
     let replacingInvalid = false;
     const oldRevision = state?.stateRevision;
@@ -1812,6 +1814,7 @@ async function loadBitmapFromFile(f){
     }
     if(!isOperatorCommand(d.cmd) || !hasOperatorOwnership() ||
         baselineOwnerSession !== getOperatorSession() || typeof _onCommand !== "function") return;
+    if(d.protocol !== undefined && d.protocol !== 1) return;
     const modern = d.protocol === 1;
     // A stale target is never redirected to a newly acquired owner. Legacy
     // senders are accepted without a target but cannot get modern guarantees.
@@ -1834,10 +1837,11 @@ async function loadBitmapFromFile(f){
     }
     let status="rejected",reason="no applicable change";
     const before=committedRevision;
+    const attemptsBefore=saveAttemptCount;
     try{
       _onCommand(d);
       if(committedRevision>before){status="applied";reason="committed";}
-      else if(persistence.save==="failed"){reason="state save failed";}
+      else if(saveAttemptCount!==attemptsBefore && persistence.save==="failed"){reason="state save failed";}
     }catch(error){
       if(committedRevision>before){status="applied";reason="committed; UI follow-up failed";}
       else {status="unknown";reason="command handler error";}
