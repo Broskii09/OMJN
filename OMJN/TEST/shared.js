@@ -27,6 +27,72 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     return "omjn." + APP_SCOPE + "." + s;
   }
 
+  // ---- Operator authority (same origin / storage partition / environment) ----
+  // Cooperating TEST Operators hold an exclusive Web Lock for the lifetime of
+  // their control session. Never steal a lock from a potentially live show.
+  let operatorOwnership = "idle";
+  let operatorAttempt = 0;
+  let releaseOwnerLock = null;
+  let pendingOwnerResolve = null;
+  let pendingOwnerRequest = null;
+
+  function getOperatorOwnershipStatus(){ return operatorOwnership; }
+  function hasOperatorOwnership(){ return operatorOwnership === "active"; }
+
+  function requestOperatorOwnership(){
+    if(hasOperatorOwnership()) return Promise.resolve(true);
+    if(operatorOwnership === "pending") return pendingOwnerRequest;
+    if(!globalThis.navigator?.locks?.request){
+      operatorOwnership = "unsupported";
+      return Promise.resolve(false);
+    }
+    const attempt = ++operatorAttempt;
+    operatorOwnership = "pending";
+    pendingOwnerRequest = new Promise(resolve => {
+      pendingOwnerResolve = resolve;
+      const settle = (status, value) => {
+        if(attempt !== operatorAttempt) return;
+        operatorOwnership = status;
+        pendingOwnerResolve = null;
+        resolve(value);
+      };
+      try{
+        navigator.locks.request(scopedKey("operator.owner.v1"), { mode:"exclusive", ifAvailable:true }, async lock => {
+          if(attempt !== operatorAttempt) return;
+          if(!lock){ settle("standby", false); return; }
+          const held = new Promise(unlock => { releaseOwnerLock = unlock; });
+          settle("active", true);
+          await held;
+        }).catch(error => {
+          if(attempt !== operatorAttempt) return;
+          releaseOwnerLock = null;
+          console.error("Operator lock failed:", error);
+          settle("error", false);
+        });
+      }catch(error){
+        console.error("Operator lock request failed:", error);
+        settle("error", false);
+      }
+    });
+    return pendingOwnerRequest;
+  }
+
+  function releaseOperatorOwnership(){
+    ++operatorAttempt;
+    const unlock = releaseOwnerLock;
+    const settle = pendingOwnerResolve;
+    releaseOwnerLock = null;
+    pendingOwnerResolve = null;
+    pendingOwnerRequest = null;
+    operatorOwnership = "standby";
+    if(settle) settle(false);
+    if(unlock) unlock();
+  }
+
+  window.addEventListener("pagehide", () => {
+    if(operatorOwnership === "active" || operatorOwnership === "pending") releaseOperatorOwnership();
+  });
+
   // ---- Site update prompt ----
   const SITE_VERSION_URL = "./site-version.json";
   const SITE_UPDATE_POLL_MS = 15000;
@@ -517,10 +583,11 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
   const STATE_BACKUP_KEY = scopedKey("showState.lastGood.v1");
   const STATE_INVALID_KEY = scopedKey("showState.invalid.v1");
   const STATE_BACKUP_MAX_CHARS = 256 * 1024;
-  const persistence = { load:"initial", save:"idle", backup:"idle", invalidPreserved:false };
+  const persistence = { load:"initial", save:"idle", backup:"idle", invalidPreserved:false, conflict:false };
   let invalidPrimaryRaw = null;
   // Cache only a validated primary string, never a default or recovered copy.
   let lastValidatedPrimaryRaw;
+  let expectedPrimaryRaw;
 
   function getPersistenceStatus(){
     return { ...persistence };
@@ -809,10 +876,17 @@ if(!s.history) s.history = { undo:[], redo:[] };
     }catch(_){ return false; }
   }
 
-  function loadState(){
+  function loadState(options = {}){
+    if(options.freshOwner === true){
+      Object.assign(persistence, {load:"initial",save:"idle",backup:"idle",invalidPreserved:false,conflict:false});
+      invalidPrimaryRaw = null;
+      lastValidatedPrimaryRaw = undefined;
+      expectedPrimaryRaw = undefined;
+    }
     let raw;
     try{
       raw = localStorage.getItem(STORAGE_KEY);
+      expectedPrimaryRaw = raw;
       // Preserve the historical production-only legacy migration.
       if(raw === null && APP_SCOPE === "prod"){
         const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
@@ -822,6 +896,7 @@ if(!s.history) s.history = { undo:[], redo:[] };
             localStorage.setItem(STORAGE_KEY, legacy);
             localStorage.removeItem(LEGACY_STORAGE_KEY);
             lastValidatedPrimaryRaw = legacy;
+            expectedPrimaryRaw = legacy;
           }catch(_){}
           persistence.load = "ok";
           return migrated;
@@ -864,6 +939,7 @@ if(!s.history) s.history = { undo:[], redo:[] };
     let raw;
     let replacingInvalid = false;
     try{
+      if(!hasOperatorOwnership()) throw new Error("Only the active Operator can save show state.");
       assertSnapshotShape(state, true);
       raw = JSON.stringify(state);
       const currentRaw = localStorage.getItem(STORAGE_KEY);
@@ -888,8 +964,16 @@ if(!s.history) s.history = { undo:[], redo:[] };
       if(persistence.load === "invalid" && options.replaceInvalid !== true){
         throw new Error("Saved state unavailable or invalid. Reload, or confirm a new show or import before replacing it.");
       }
+      // Compare the exact stored bytes accepted at load/last commit. This is
+      // an optimistic conflict guard, not atomic fencing of legacy writers.
+      if(currentRaw !== expectedPrimaryRaw && !(options.replaceInvalid === true && persistence.load === "invalid" && currentRaw === invalidPrimaryRaw)){
+        persistence.conflict = true;
+        throw new Error("Saved show changed outside this Operator. Reload before continuing.");
+      }
       replacingInvalid = persistence.load === "invalid";
       localStorage.setItem(STORAGE_KEY, raw);
+      expectedPrimaryRaw = raw;
+      persistence.conflict = false;
       lastValidatedPrimaryRaw = raw;
       invalidPrimaryRaw = null;
       persistence.save = "ok";
@@ -1432,7 +1516,9 @@ function houseBandActiveMembersByCategory(state){
   }
 
   async function putAsset(assetId, blob){
+    if(!hasOperatorOwnership()) throw new Error("Only the active Operator can write media.");
     const db = await openAssetDB();
+    if(!hasOperatorOwnership()) { db.close(); throw new Error("Operator control ended before media write."); }
     return new Promise((resolve, reject) => {
       const tx = db.transaction(ASSET_DB.store, "readwrite");
       tx.objectStore(ASSET_DB.store).put(blob, assetId);
@@ -1452,7 +1538,9 @@ function houseBandActiveMembersByCategory(state){
   }
 
   async function deleteAsset(assetId){
+    if(!hasOperatorOwnership()) throw new Error("Only the active Operator can delete media.");
     const db = await openAssetDB();
+    if(!hasOperatorOwnership()) { db.close(); throw new Error("Operator control ended before media deletion."); }
     return new Promise((resolve, reject) => {
       const tx = db.transaction(ASSET_DB.store, "readwrite");
       tx.objectStore(ASSET_DB.store).delete(assetId);
@@ -1757,6 +1845,7 @@ async function loadBitmapFromFile(f){
     appScope: APP_SCOPE, scopedKey, isAdSlotType, isAllStarJamSlotType, ensureFormA11y,
     uid, defaultState, loadState, saveState, publish, subscribe, sendCommand, subscribeCommand,
     prepareImportedState, getPersistenceStatus,
+    requestOperatorOwnership, releaseOperatorOwnership, hasOperatorOwnership, getOperatorOwnershipStatus,
     getSlotType, effectiveMinutes, getSlotOriginalScheduledDurationMs, getSlotScheduleAdjustmentMs, getSlotEffectiveScheduledDurationMs, displaySlotTypeLabel, normalizeSlot,
     // House Band
     houseBandInstrumentOptions, houseBandCategories,
