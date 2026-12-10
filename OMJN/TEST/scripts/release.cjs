@@ -15,6 +15,19 @@ const hashPattern = /^[0-9a-f]{64}$/;
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 const git = (repo, ...args) => execFileSync("git", ["-C", repo, ...args], { maxBuffer: 64 * 1024 * 1024 });
 const scope = env => { assert(env === "test" || env === "prod", "Invalid environment"); return env === "test" ? "OMJN/TEST" : "OMJN"; };
+// A local release command must not target the former shared Pages repository.
+const REPO_URLS = new Set([
+  "https://github.com/Broskii09/OMJN.git", "https://github.com/Broskii09/OMJN",
+  "git@github.com:Broskii09/OMJN.git", "ssh://git@github.com/Broskii09/OMJN.git"
+]);
+function assertDedicatedRepo(repo) {
+  for (const args of [["remote","get-url","--all","origin"],["remote","get-url","--push","--all","origin"]]) {
+    let urls;
+    try { urls = git(repo,...args).toString().trim().split(/\r?\n/); }
+    catch { throw new Error("Dedicated OMJN origin required"); }
+    assert(urls.length === 1 && REPO_URLS.has(urls[0]), "Dedicated OMJN origin required (fetch and push)");
+  }
+}
 function safeName(name) {
   return typeof name === "string" && !name.includes("\\") && !/[\u0000-\u001f\u007f]/.test(name)
     && name.split("/").every(p => p && p !== "." && p !== ".." && !p.startsWith(".") && !/[:*?"<>|]/.test(p));
@@ -100,6 +113,7 @@ function createBundle(files, source, env, out) {
 }
 function build(repo, ref, out) {
   repo = fs.realpathSync(repo);
+  assertDedicatedRepo(repo);
   assert(shaPattern.test(ref), "Build requires an exact 40-character commit SHA");
   const actual = git(repo, "rev-parse", ref + "^{commit}").toString().trim();
   assert(actual === ref, "Source commit mismatch");
@@ -198,6 +212,7 @@ function stage(bundle, repo, env, expectedHead, source, hash) {
   approve(verified, source, hash);
   assert(verified.manifest.environment === env, "Bundle environment mismatch");
   const root = fs.realpathSync(git(repo, "rev-parse", "--show-toplevel").toString().trim());
+  assertDedicatedRepo(root);
   const branch = git(root, "branch", "--show-current").toString().trim();
   assert(branch.startsWith("omjn-release-" + env + "-"), "Use a dedicated omjn-release-" + env + "-* branch");
   assert(shaPattern.test(expectedHead || "") && git(root, "rev-parse", "HEAD").toString().trim() === expectedHead, "Target HEAD mismatch");
@@ -273,5 +288,5 @@ async function main(args) {
   if (command === "stage") result = stage(opts["--bundle"],opts["--repo"],opts["--environment"],opts["--expected-head"],source,hash);
   process.stdout.write(JSON.stringify(summarize(result),null,2) + "\n");
 }
-module.exports = { build, verify, promote, verifyHosted, stage, runtimePath, digest, REQUIRED };
+module.exports = { build, verify, promote, verifyHosted, stage, runtimePath, digest, REQUIRED, assertDedicatedRepo, checkNames, validateReferences, orderedEntries };
 if (require.main === module) main(process.argv.slice(2)).catch(error => { console.error(error.message); process.exitCode = 1; });
