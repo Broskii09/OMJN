@@ -597,6 +597,16 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
   let baselineOwnerSession = null;
   let committedRevision = 0;
   function getCommittedRevision(){ return committedRevision; }
+  // A lightweight identity for pairing history with the exact primary bytes.
+  // This is an accidental-mismatch detector, not a cryptographic signature.
+  function getCommittedStateIdentity(){
+    if(typeof expectedPrimaryRaw !== "string") return null;
+    let h = 2166136261;
+    for(let i=0;i<expectedPrimaryRaw.length;i++){
+      h = Math.imul(h ^ expectedPrimaryRaw.charCodeAt(i), 16777619);
+    }
+    return committedRevision + ":" + expectedPrimaryRaw.length + ":" + (h >>> 0).toString(16);
+  }
 
   function getPersistenceStatus(){
     return { ...persistence };
@@ -1911,7 +1921,7 @@ async function loadBitmapFromFile(f){
     uid, defaultState, loadState, saveState, publish, subscribe, sendCommand, subscribeCommand,
     prepareImportedState, getPersistenceStatus,
     requestOperatorOwnership, releaseOperatorOwnership, hasOperatorOwnership, getOperatorOwnershipStatus,
-    getOperatorSession, isOperatorSession, getCommittedRevision,
+    getOperatorSession, isOperatorSession, getCommittedRevision, getCommittedStateIdentity,
     getSlotType, effectiveMinutes, getSlotOriginalScheduledDurationMs, getSlotScheduleAdjustmentMs, getSlotEffectiveScheduledDurationMs, displaySlotTypeLabel, normalizeSlot,
     // House Band
     houseBandInstrumentOptions, houseBandCategories,
