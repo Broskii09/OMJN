@@ -7,6 +7,7 @@
   let adBlobUrl = null;
   let adRenderGeneration = 0;
   let adRenderKey = null;
+  let adRetryPending = false;
 
   // ---- Element refs ----
   const el = {
@@ -1932,18 +1933,20 @@
   function clearAdMedia(){
     ++adRenderGeneration;
     adRenderKey = null;
+    adRetryPending = false;
     if(el.adFail) el.adFail.style.display = "none";
     if(el.adImg){
       el.adImg.onload = null; el.adImg.onerror = null;
       el.adImg.style.display = "none"; el.adImg.removeAttribute("src");
     }
     if(el.adVideo){
+      const hadSource=el.adVideo.hasAttribute("src");
       el.adVideo.onended = null; el.adVideo.onerror = null;
       try{ el.adVideo.pause(); }catch(_){}
       el.adVideo.style.display = "none";
       el.adVideo.removeAttribute("src");
       el.adVideo.loop = false; el.adVideo.muted = true;
-      try{ el.adVideo.load(); }catch(_){}
+      if(hadSource){try{ el.adVideo.load(); }catch(_){}}
     }
     if(adBlobUrl){try{URL.revokeObjectURL(adBlobUrl);}catch(_){}adBlobUrl=null;}
   }
@@ -1964,14 +1967,16 @@
     const key=JSON.stringify([slot?.id,kind,source,assetId,url,ad.audioOn===true]);
     // A canonical revision may update the queue or settings without touching
     // the active ad. Do not restart an in-flight read or playing video.
-    if(key===adRenderKey)return;
+    if(key===adRenderKey&&!adRetryPending)return;
     clearAdMedia();adRenderKey=key;
     const generation=adRenderGeneration;
     const current=()=>generation===adRenderGeneration&&key===adRenderKey;
     const fail=()=>{
       if(!current())return;
       // Retain retry-on-next-state-update behavior for an actual load failure.
-      adRenderKey=null;
+      // A failed play/load is not a superseded generation. Keep current
+      // callbacks valid until an actual transition/retry invalidates them.
+      adRetryPending=true;
       if(el.adFail)el.adFail.style.display="";
     };
     let src="";

@@ -1871,7 +1871,7 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
       const viewer=await fresh.newPage();await viewer.goto(new URL("viewer.html",page.url()).href);
       await viewer.evaluate(()=>{
         const video=document.getElementById("adVideo");window.__played={max:0,ended:false,width:0,error:null};
-        video.addEventListener("timeupdate",()=>{window.__played.max=Math.max(window.__played.max,video.currentTime);window.__played.width=video.videoWidth;});
+        video.addEventListener("timeupdate",()=>{window.__played.max=Math.max(window.__played.max,video.currentTime);window.__played.width=Math.max(window.__played.width,video.videoWidth);});
         video.addEventListener("ended",()=>{window.__played.ended=true;});
         video.addEventListener("error",()=>{if(video.getAttribute("src"))window.__played.error=video.error?.message||"decode error";});
       });
