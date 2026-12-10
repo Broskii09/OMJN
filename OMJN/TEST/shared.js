@@ -839,17 +839,23 @@ if(!s.history) s.history = { undo:[], redo:[] };
     }
   }
 
-  function saveState(state){
+  function saveState(state, options = {}){
     let raw;
+    let replacingInvalid = false;
     try{
       assertSnapshotShape(state, true);
       raw = JSON.stringify(state);
       if(invalidPrimaryRaw !== null && localStorage.getItem(STORAGE_KEY) === invalidPrimaryRaw){
         persistence.invalidPreserved = preserveInvalidPrimary(invalidPrimaryRaw);
         if(!persistence.invalidPreserved) throw new Error("Cannot preserve invalid saved state; refusing to overwrite.");
+        if(persistence.load === "invalid" && options.replaceInvalid !== true){
+          throw new Error("Invalid saved state has no usable backup. Confirm a new show or import before replacing it.");
+        }
+        replacingInvalid = persistence.load === "invalid";
       }
       localStorage.setItem(STORAGE_KEY, raw);
       persistence.save = "ok";
+      if(replacingInvalid) persistence.load = "replaced";
     }catch(error){
       persistence.save = "failed";
       throw error;
@@ -1506,12 +1512,12 @@ async function loadBitmapFromFile(f){
     try{ deliverCommandMessage(JSON.parse(e.newValue)); }catch(_){}
   });
 
-  function publish(state){
+  function publish(state, options = {}){
     const previousSavedAt = state.lastSavedAt;
     try{
       // Stamp save time (used by Operator status banner)
       state.lastSavedAt = now();
-      saveState(state);
+      saveState(state, options);
     }catch(e){
       state.lastSavedAt = previousSavedAt;
       console.error("Publish failed:", e);
