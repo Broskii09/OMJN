@@ -1098,7 +1098,8 @@ if(!s.history) s.history = { undo:[], redo:[] };
     };
     for(const slot of snapshot.queue || []){
       add(slot?.media,"imageAssetId","performer-image");
-      if(slot?.ad?.source === "upload") add(slot.ad,"assetId",slot.ad.kind === "video" || slot.slotTypeId === "ad_video" ? "video-ad" : "graphic-ad");
+      // Match Viewer’s legacy sourceMode fallback and case normalization.
+      if(String(slot?.ad?.source || slot?.ad?.sourceMode || "").toLowerCase() === "upload") add(slot.ad,"assetId",String(slot.ad.kind || "").toLowerCase() === "video" || slot.slotTypeId === "ad_video" ? "video-ad" : "graphic-ad");
     }
     add(snapshot.viewerPrefs?.sponsorBug,"uploadAssetId","sponsor-image");
     return refs;

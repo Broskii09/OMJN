@@ -1532,7 +1532,9 @@ test.describe("OMJN Phase 3D media reference closeout",()=>{
       const s=OMJN.defaultState();
       s.operatorPrefs.enableSponsorAdSlots=true;
       const ad=(id,kind)=>({id,displayName:id,slotTypeId:kind==="video"?"ad_video":"ad_graphic",status:"QUEUED",ad:{kind,source:"upload",assetId:id}});
-      s.queue=[ad("qa-graphic","graphic"),ad("qa-video","video")];
+      const legacy=ad("qa-video","video");
+      delete legacy.ad.source; legacy.ad.sourceMode="UPLOAD";
+      s.queue=[ad("qa-graphic","graphic"),legacy];
       await OMJN.putAsset("qa-graphic",new Blob(["fixture"],{type:"image/png"}));
       return s;
     });
