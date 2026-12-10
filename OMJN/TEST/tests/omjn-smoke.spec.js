@@ -682,3 +682,211 @@ test.describe("OMJN Phase 3B first ownership and transaction increment",()=>{
     expect((await saved(page)).primary).toBeNull();
   });
 });
+
+test.describe("OMJN Phase 3B ownership lifecycle and consistency",()=>{
+  const primary="omjn.test.showState.v1";
+  const history="omjn.test.operator.history.v1";
+  const marker="omjn.test.operator.history.commit.v1";
+  const unpaired="omjn.test.operator.history.unpaired.v1";
+  async function active(page){
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+  }
+  async function snapshot(page){
+    return page.evaluate(({primary,history,marker})=>({
+      primary:localStorage.getItem(primary), history:localStorage.getItem(history), marker:localStorage.getItem(marker)
+    }),{primary,history,marker});
+  }
+  async function loadImport(page, value){
+    await page.locator("#importFile").setInputFiles({
+      name:"delayed-import.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(value))
+    });
+  }
+
+  test("simultaneous Operator startup elects one writer; repeated owner reload retains paused show and history",async ({page,context})=>{
+    const other=await context.newPage();
+    await Promise.all([page.goto("operator.html"),other.goto("operator.html")]);
+    await Promise.all([page,other].map(p=>expect(p.locator("body")).toHaveAttribute("data-operator-ownership",/^(active|standby)$/)));
+    const states=await Promise.all([page,other].map(p=>p.locator("body").getAttribute("data-operator-ownership")));
+    expect(states.slice().sort()).toEqual(["active","standby"]);
+    const owner=states[0]==="active"?page:other;
+    const standby=owner===page?other:page;
+    await addPerformerFromFirstOpenSlot(owner,"Rapid Reload Test");
+    await startNextPerformer(owner);
+    await owner.locator("#btnPauseResume").click();
+    await expect(owner.locator("#statusBanner")).toContainText("Phase: PAUSED");
+    const before=await snapshot(owner);
+    const paused=JSON.parse(before.primary);
+    for(let i=0;i<3;i++){
+      await owner.reload();
+      await active(owner);
+      await expect(owner.locator("#statusBanner")).toContainText("Phase: PAUSED");
+      expect(await snapshot(owner)).toEqual(before);
+      expect(await owner.evaluate(()=>OMJN.loadState().currentSlotId)).toBe(paused.currentSlotId);
+      await expect(standby.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    }
+    await owner.close();
+    await standby.locator("#btnAcquireOperator").click();
+    await active(standby);
+    expect(await snapshot(standby)).toEqual(before);
+    await expect(standby.locator("#btnUndo")).toBeEnabled();
+  });
+
+  test("observer reads cannot rebase active Operator conflict guard",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Observer Conflict Test");
+    await startNextPerformer(page);
+    const before=await snapshot(page);
+    const external=JSON.stringify({...JSON.parse(before.primary),showTitle:"External change read by diagnostics"});
+    const read=await page.evaluate(({primary,external})=>{
+      localStorage.setItem(primary,external);
+      // Even a second freshOwner call cannot rebase the existing session.
+      return [OMJN.loadState().showTitle,OMJN.loadState({freshOwner:true}).showTitle];
+    },{primary,external});
+    expect(read).toEqual(["External change read by diagnostics","External change read by diagnostics"]);
+    await page.locator("#btnPauseResume").click();
+    await expect(page.locator("#statusBanner")).toContainText("Saved show changed outside this Operator");
+    await expect(page.locator("#statusBanner")).toContainText("Phase: LIVE");
+    expect(await snapshot(page)).toEqual({...before,primary:external});
+  });
+
+  test("committed revisions advance across undo redo import and reload without accepting imported revision",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Revision A");
+    const first=JSON.parse((await snapshot(page)).primary).stateRevision;
+    expect(first).toBeGreaterThan(0);
+    await addPerformerFromFirstOpenSlot(page,"Revision B");
+    const second=JSON.parse((await snapshot(page)).primary).stateRevision;
+    expect(second).toBe(first+1);
+    await page.locator("#btnUndo").click();
+    expect(JSON.parse((await snapshot(page)).primary).stateRevision).toBe(second+1);
+    await page.locator("#btnRedo").click();
+    const redo=JSON.parse((await snapshot(page)).primary);
+    expect(redo.stateRevision).toBe(second+2);
+    await loadImport(page,{...redo,stateRevision:1});
+    await expect.poll(async()=>JSON.parse((await snapshot(page)).primary).stateRevision).toBe(second+3);
+    await page.reload();
+    await active(page);
+    expect(await page.evaluate(()=>OMJN.getCommittedRevision())).toBe(second+3);
+    await addPerformerFromFirstOpenSlot(page,"Revision C");
+    expect(JSON.parse((await snapshot(page)).primary).stateRevision).toBe(second+4);
+  });
+
+  test("delayed show import cannot apply after same-tab ownership release and reacquisition",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Keep After Handoff");
+    const before=await snapshot(page);
+    const candidate={...JSON.parse(before.primary),showTitle:"Stale Import"};
+    const originalSession=await page.evaluate(()=>OMJN.getOperatorSession());
+    await page.evaluate(()=>{
+      const original=File.prototype.text;
+      File.prototype.text=function(){
+        const file=this;
+        return new Promise((resolve,reject)=>{
+          window.__finishDelayedImport=()=>original.call(file).then(resolve,reject);
+        });
+      };
+    });
+    let message="";
+    page.on("dialog",async d=>{message=d.message();await d.accept();});
+    await loadImport(page,candidate);
+    await expect.poll(()=>page.evaluate(()=>typeof window.__finishDelayedImport)).toBe("function");
+    await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent("pagehide",{persisted:true})));
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    await page.locator("#btnAcquireOperator").click();
+    await active(page);
+    expect(await page.evaluate(()=>OMJN.getOperatorSession())).not.toBe(originalSession);
+    await page.evaluate(()=>window.__finishDelayedImport());
+    await expect.poll(()=>message).toContain("Operator control changed");
+    expect(await snapshot(page)).toEqual(before);
+  });
+
+  test("delayed import rejects intervening committed edit in the same owner session",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Original Import Race");
+    const candidate={...JSON.parse((await snapshot(page)).primary),showTitle:"Stale Import"};
+    await page.evaluate(()=>{
+      const original=File.prototype.text;
+      File.prototype.text=function(){
+        const file=this;
+        return new Promise((resolve,reject)=>{
+          window.__finishDelayedImport=()=>original.call(file).then(resolve,reject);
+        });
+      };
+    });
+    let message="";
+    page.on("dialog",async d=>{message=d.message();await d.accept();});
+    await loadImport(page,candidate);
+    await expect.poll(()=>page.evaluate(()=>typeof window.__finishDelayedImport)).toBe("function");
+    await addPerformerFromFirstOpenSlot(page,"Newer Committed Performer");
+    const before=await snapshot(page);
+    await page.evaluate(()=>window.__finishDelayedImport());
+    await expect.poll(()=>message).toContain("Show changed while the operation was pending");
+    expect(await snapshot(page)).toEqual(before);
+  });
+
+  test("interrupted history marker write warns and never restores mismatched history on reload",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"History Before Failure");
+    const before=await snapshot(page);
+    expect(before.marker).not.toBeNull();
+    await page.evaluate(marker=>{
+      const original=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){
+        if(k===marker)throw new DOMException("Simulated marker write failure","QuotaExceededError");
+        return original.call(this,k,v);
+      };
+    },marker);
+    await addPerformerFromFirstOpenSlot(page,"History Commit Survives");
+    await expect(page.locator("#statusBanner")).toContainText("Undo history not saved");
+    await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
+    const interrupted=await snapshot(page);
+    expect(interrupted.marker).toBe(before.marker);
+    expect(JSON.parse(interrupted.primary).stateRevision).toBe(JSON.parse(before.primary).stateRevision+1);
+    expect(interrupted.history).not.toBe(before.history);
+    await page.reload();
+    await active(page);
+    await expect(page.locator("#statusBanner")).toContainText("Saved undo history does not match this show");
+    await expect(page.locator("#btnUndo")).toBeDisabled();
+    expect(await snapshot(page)).toEqual(interrupted);
+    await addPerformerFromFirstOpenSlot(page,"New Paired History");
+    expect(await page.evaluate(key=>localStorage.getItem(key),unpaired)).toBe(interrupted.history);
+    const paired=await snapshot(page);
+    expect(paired.marker).not.toBe(interrupted.marker);
+    await page.reload();
+    await active(page);
+    await expect(page.locator("#btnUndo")).toBeEnabled();
+    await expect(page.locator("#statusBanner")).not.toContainText("Saved undo history does not match");
+  });
+
+  test("failed inline edit retains draft and does not falsely report successful save",async ({page})=>{
+    await page.goto("operator.html");
+    await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Draft Before Failure");
+    const before=await snapshot(page);
+    const row=page.locator(".paperSlotEmpty").first();
+    await row.getByRole("button",{name:"Add Performer"}).click();
+    const edit=page.locator(".queueItem.isEditing").first();
+    await edit.locator(".qExpander input[type=text]").first().fill("Retained Unsaved Draft");
+    await edit.locator(".qExpander select").first().selectOption("musician");
+    await page.evaluate(primary=>{
+      window.__originalStorageSet=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){
+        if(k===primary)throw new DOMException("Simulated primary write failure","QuotaExceededError");
+        return window.__originalStorageSet.call(this,k,v);
+      };
+    },primary);
+    await edit.locator(".qDeleteColumn.isEditing .qActionSave").click();
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    await expect(edit.locator(".qExpander input[type=text]").first()).toHaveValue("Retained Unsaved Draft");
+    expect(await snapshot(page)).toEqual(before);
+    await page.evaluate(()=>{Storage.prototype.setItem=window.__originalStorageSet;});
+    await edit.locator(".qDeleteColumn.isEditing .qActionSave").click();
+    await expect(page.locator(".queueItem").filter({hasText:"Retained Unsaved Draft"})).toBeVisible();
+    await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
+  });
+});
