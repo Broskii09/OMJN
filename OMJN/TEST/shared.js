@@ -1656,6 +1656,18 @@ function houseBandActiveMembersByCategory(state){
     });
   }
 
+  async function listAssetKeys(){
+    const db = await openAssetDB();
+    return new Promise((resolve,reject)=>{
+      try{
+        const tx = db.transaction(ASSET_DB.store,"readonly");
+        const req = tx.objectStore(ASSET_DB.store).getAllKeys();
+        tx.oncomplete = ()=>{ db.close(); resolve(req.result); };
+        tx.onabort = ()=>{ db.close(); reject(tx.error || new Error("Asset inventory read aborted.")); };
+      }catch(error){ db.close(); reject(error); }
+    });
+  }
+
   function deleteAsset(assetId, session = getOperatorSession(), canDelete){
     return writeAsset(assetId, null, true, session, canDelete);
   }
@@ -2102,7 +2114,7 @@ async function loadBitmapFromFile(f){
     
 
     computeNextTwo, computeNextThree, computeCurrent, computeTimer,
-    openAssetDB, putAsset, getAsset, deleteAsset, compressImageFile,
+    openAssetDB, putAsset, getAsset, listAssetKeys, deleteAsset, compressImageFile,
     formatMMSS, sanitizeText, applyThemeToDocument,
     getSiteVersion, getLatestSiteVersion,
     getSiteUpdateStatus, checkForSiteUpdateNow, resetSiteUpdateDismissal, promptOpenTabsToRefresh

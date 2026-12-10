@@ -1403,3 +1403,119 @@ test.describe("OMJN Phase 3D history and media retention",()=>{
     expect(await blobExists(page,id)).toBe(true);
   });
 });
+
+
+test.describe("OMJN Phase 3D history boundaries and asset diagnostics",()=>{
+  const prefix="omjn.test.", primary=prefix+"showState.v1", history=prefix+"operator.history.v1", marker=prefix+"operator.history.commit.v1", quarantine=prefix+"operator.history.unpaired.v1";
+  async function active(page){await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");}
+  async function snapshot(page){return page.evaluate(keys=>keys.map(k=>localStorage.getItem(k)),[primary,history,marker]);}
+  async function slot(page,name){return page.evaluate(name=>OMJN.loadState().queue.find(s=>s.displayName===name)||null,name);}
+  async function hasBlob(page,id){return page.evaluate(async id=>!!await OMJN.getAsset(id),id);}
+  async function image(page){return Buffer.from(await page.evaluate(()=>{const c=document.createElement("canvas");c.width=4;c.height=4;const x=c.getContext("2d");x.fillStyle="#a0ccff";x.fillRect(0,0,4,4);return c.toDataURL("image/png").split(",")[1];}),"base64");}
+  async function withPerformer(page,name){
+    await page.goto("operator.html");await active(page);
+    const row=await addPerformerFromFirstOpenSlot(page,name);
+    await row.locator(".qActionEdit").click();
+    await row.locator('input[type="file"][accept="image/*"]').setInputFiles({name:"performer.png",mimeType:"image/png",buffer:await image(page)});
+    await expect.poll(async()=> (await slot(page,name))?.media?.imageAssetId).toBeTruthy();
+    const id=(await slot(page,name)).media.imageAssetId;
+    await expect.poll(()=>hasBlob(page,id)).toBe(true);
+    return {row,id};
+  }
+  async function advanced(page){await page.locator("#btnSettings").click();await page.locator('.settingsTabBtn[data-tab="advanced"]').click();}
+  async function importState(page,state){await page.locator("#importFile").setInputFiles({name:"show.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(state))});}
+  test("performer image clear preserves blob and restores it through undo and redo",async({page})=>{
+    const name="Performer Asset", {row,id}=await withPerformer(page,name);
+    await row.getByRole("button",{name:"Clear",exact:true}).click();
+    await expect.poll(async()=> (await slot(page,name)).media.imageAssetId).toBeNull();
+    await row.locator(".qActionCancel").click();
+    expect(await hasBlob(page,id)).toBe(true);
+    await page.locator("#btnUndo").click();
+    await expect.poll(async()=> (await slot(page,name)).media.imageAssetId).toBe(id);
+    expect(await hasBlob(page,id)).toBe(true);
+    await page.locator("#btnRedo").click();
+    await expect.poll(async()=> (await slot(page,name)).media.imageAssetId).toBeNull();
+    expect(await hasBlob(page,id)).toBe(true);
+  });
+  test("completed performer deletion retains image for undo across owner handoff",async({page,context})=>{
+    const name="Completed Media", {row,id}=await withPerformer(page,name);
+    await row.locator(".qActionCancel").click();
+    await startNextPerformer(page);
+    page.once("dialog",d=>d.accept());await page.locator("#btnEnd").click();
+    await expect(page.locator("#statusBanner")).toContainText("Phase: SPLASH");
+    page.once("dialog",d=>d.accept());await row.locator(".qActionDelete").click();
+    await expect.poll(()=>slot(page,name)).toBeNull();
+    expect(await hasBlob(page,id)).toBe(true);
+    const next=await context.newPage();await next.goto("operator.html");
+    await expect(next.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    await page.close();await next.locator("#btnAcquireOperator").click();await active(next);
+    await next.locator("#btnUndo").click();
+    await expect.poll(async()=> (await slot(next,name))?.media?.imageAssetId).toBe(id);
+    expect(await hasBlob(next,id)).toBe(true);
+  });
+  test("paired but malformed history is quarantined rather than partially restored",async({page})=>{
+    await page.goto("operator.html");await active(page);await addPerformerFromFirstOpenSlot(page,"Keep Corrupt History Show");
+    const corrupted=await page.evaluate(({history,marker})=>{
+      const raw=JSON.stringify({undo:["{broken json"],redo:[]});
+      const old=JSON.parse(localStorage.getItem(marker));let h=2166136261;
+      for(let i=0;i<raw.length;i++)h=Math.imul(h^raw.charCodeAt(i),16777619);
+      localStorage.setItem(history,raw);localStorage.setItem(marker,JSON.stringify({state:old.state,history:raw.length+":"+(h>>>0).toString(16)}));return raw;
+    },{history,marker});
+    const before=await snapshot(page);
+    await page.reload();await active(page);
+    await expect(page.locator("#btnUndo")).toBeDisabled();
+    await expect(page.locator("#statusBanner")).toContainText("Saved undo history does not match");
+    expect(await snapshot(page)).toEqual(before);
+    await addPerformerFromFirstOpenSlot(page,"New Valid History");
+    expect(await page.evaluate(k=>localStorage.getItem(k),quarantine)).toBe(corrupted);
+    await page.locator("#btnUndo").click();
+    await expect.poll(()=>slot(page,"New Valid History")).toBeNull();
+    expect(await slot(page,"Keep Corrupt History Show")).not.toBeNull();
+  });
+  test("New Show clears history only after successful save and retains local media",async({page})=>{
+    const name="Reset Media", {row,id}=await withPerformer(page,name);
+    await row.locator(".qActionCancel").click();const before=await snapshot(page);
+    await page.evaluate(key=>{const orig=Storage.prototype.setItem;window.__originalSet=orig;Storage.prototype.setItem=function(k,v){if(k===key)throw new Error("Simulated save failure");return orig.call(this,k,v);};},primary);
+    page.once("dialog",d=>d.accept());await page.locator("#btnReset").click();
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");expect(await snapshot(page)).toEqual(before);
+    await page.evaluate(()=>{Storage.prototype.setItem=window.__originalSet;});
+    page.once("dialog",d=>d.accept());await page.locator("#btnReset").click();
+    await expect.poll(()=>slot(page,name)).toBeNull();await expect(page.locator("#btnUndo")).toBeDisabled();await expect(page.locator("#btnRedo")).toBeDisabled();
+    expect(JSON.parse((await snapshot(page))[1])).toEqual({undo:[],redo:[]});expect(await hasBlob(page,id)).toBe(true);
+    await page.reload();await active(page);await expect(page.locator("#btnUndo")).toBeDisabled();
+  });
+  test("successful JSON import resets history without deleting displaced image blobs",async({page})=>{
+    const name="Imported Away", {row,id}=await withPerformer(page,name);
+    await row.locator(".qActionCancel").click();
+    const fresh=await page.evaluate(()=>OMJN.defaultState());
+    await importState(page,fresh);
+    await expect.poll(()=>slot(page,name)).toBeNull();await expect(page.locator("#btnUndo")).toBeDisabled();
+    expect(JSON.parse((await snapshot(page))[1])).toEqual({undo:[],redo:[]});expect(await hasBlob(page,id)).toBe(true);
+  });
+  test("read-only inventory distinguishes missing, retained and candidate images without deleting any",async({page})=>{
+    const name="Inventory Asset", {row,id}=await withPerformer(page,name);
+    await row.getByRole("button",{name:"Clear",exact:true}).click();
+    await expect.poll(async()=> (await slot(page,name)).media.imageAssetId).toBeNull();
+    await row.locator(".qActionCancel").click();
+    await page.evaluate(()=>OMJN.putAsset("qa-orphan",new Blob(["orphan"])));
+    const before=await snapshot(page);const keys=await page.evaluate(()=>OMJN.listAssetKeys());
+    await advanced(page);await page.locator("#btnScanAssetInventory").click();
+    const status=page.locator("#assetInventoryStatus");
+    await expect(status).toContainText("Retained by history, recovery or metadata: 1");
+    await expect(status).toContainText("Unreferenced candidates: 1");await expect(status).toContainText("qa-orphan");
+    expect(await page.evaluate(()=>OMJN.listAssetKeys())).toEqual(keys);expect(await snapshot(page)).toEqual(before);
+    await page.evaluate(()=>{const original=Storage.prototype.getItem;Storage.prototype.getItem=function(k){if(k==="omjn.test.operator.history.unpaired.v1")throw new Error("Unreadable recovery");return original.call(this,k);};});
+    await page.locator("#btnScanAssetInventory").click();await expect(status).toContainText("unreferenced candidates unknown");
+    expect(await hasBlob(page,id)).toBe(true);expect(await hasBlob(page,"qa-orphan")).toBe(true);
+  });
+  test("history recovery export preserves raw quarantine bytes without altering saved state",async({page})=>{
+    await page.goto("operator.html");await active(page);await addPerformerFromFirstOpenSlot(page,"Export Recovery");
+    await page.evaluate(k=>localStorage.setItem(k,"malformed recovery bytes"),quarantine);
+    const before=await snapshot(page);
+    await advanced(page);const pending=page.waitForEvent("download");await page.locator("#btnExportHistoryRecovery").click();
+    const download=await pending;expect(download.suggestedFilename()).toBe("omjn-history-recovery.json");
+    const stream=await download.createReadStream();const parts=[];for await(const part of stream)parts.push(part);
+    const data=JSON.parse(Buffer.concat(parts).toString("utf8"));expect(data.records.quarantine).toBe("malformed recovery bytes");expect(data.scope).toBe("test");
+    expect(await snapshot(page)).toEqual(before);
+  });
+});
