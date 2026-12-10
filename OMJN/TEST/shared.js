@@ -881,6 +881,9 @@ if(!s.history) s.history = { undo:[], redo:[] };
   function parseStoredState(raw){
     const parsed = JSON.parse(raw);
     assertSnapshotShape(parsed, true);
+    if(parsed.stateRevision !== undefined && (!Number.isSafeInteger(parsed.stateRevision) || parsed.stateRevision < 0)){
+      throw new Error("Invalid persisted state revision.");
+    }
     return normalizeStateSnapshot(parsed);
   }
 
