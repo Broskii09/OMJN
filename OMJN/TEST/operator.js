@@ -1505,13 +1505,11 @@ setBgColor: document.getElementById("setBgColor"),
       }else{
         try{ delete slot.featuredPerformersText; }catch(_){ }
       }
-    });
-
-    if(!saved) return false;
-    closeInlineEdit();
-    if(showNotice) showInlineSavedNotice(slotId);
-    render();
-    return true;
+    }, {afterCommit:()=>{
+      closeInlineEdit();
+      if(showNotice) showInlineSavedNotice(slotId);
+    }});
+    return saved;
   }
 
   function cancelInlineEdit(){
@@ -2131,6 +2129,7 @@ setBgColor: document.getElementById("setBgColor"),
     normalizeQueueSpecialSlots(s);
     normalizePerformerQueue(s);
     return setState(s, {recordHistory, afterCommit:()=>{
+      if(typeof opts.afterCommit === "function") opts.afterCommit();
       for(const effect of effects){
         try{ effect(); }catch(error){ console.warn("Post-commit cleanup failed:", error); }
       }
@@ -3778,6 +3777,7 @@ function escapeHtml(s){
         if(!blob) return;
         const assetId = OMJN.uid("sponsor");
         await stageOperatorAsset(operation, assetId, blob);
+        assertOperatorOperation(operation);
         const saved = updateState((s, afterCommit) => {
           ensureSponsorBugDefaults(s);
           const sb = s.viewerPrefs.sponsorBug;
@@ -8044,6 +8044,7 @@ function start(){
       if(!state.queue.some(slot=>slot.id===targetId)) throw new Error("Image target no longer exists.");
       const assetId = OMJN.uid("asset");
       await stageOperatorAsset(operation, assetId, blob);
+      assertOperatorOperation(operation);
       const saved = updateState(s => {
         const slot = s.queue.find(x=>x.id===targetId);
         if(!slot) throw new Error("Image target no longer exists.");
