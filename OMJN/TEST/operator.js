@@ -39,7 +39,7 @@
   const firstRequest = OMJN.requestOperatorOwnership();
   renderOwnership();
   await firstRequest;
-  let state = OMJN.loadState();
+  let state = OMJN.loadState({freshOwner:true});
 
 // Ads (Graphic + Video)
 let adCtx = null; // { mode:"add"|"edit", slotId }
@@ -462,39 +462,80 @@ setBgColor: document.getElementById("setBgColor"),
 
   // ---- Undo/Redo (operator-only) ----
   const HISTORY_KEY = OMJN.scopedKey("operator.history.v1");
+  const HISTORY_COMMIT_KEY = OMJN.scopedKey("operator.history.commit.v1");
+  const HISTORY_UNPAIRED_KEY = OMJN.scopedKey("operator.history.unpaired.v1");
   const SETTINGS_TAB_KEY = OMJN.scopedKey("operator.settingsTab.v1");
   const HISTORY_LIMIT = 20;
   let undoStack = [];
   let redoStack = [];
   let isApplyingHistory = false;
 
+  let historyStatus = "idle";
+  let unpairedHistoryRaw = null;
+
   function loadHistory(){
+    undoStack = [];
+    redoStack = [];
+    historyStatus = "idle";
+    unpairedHistoryRaw = null;
+    let raw = null;
     try{
-      const raw = localStorage.getItem(HISTORY_KEY);
-      if(!raw) return;
+      raw = localStorage.getItem(HISTORY_KEY);
+      if(raw === null) return;
+      const identity = OMJN.getCommittedStateIdentity();
+      const marker = localStorage.getItem(HISTORY_COMMIT_KEY);
+      // Only unversioned legacy primary/history pairs may lack a marker.
+      const legacy = identity && OMJN.getCommittedRevision() === 0 && marker === null && OMJN.getPersistenceStatus().load === "ok";
+      if(!identity || (!legacy && marker !== identity) || OMJN.getPersistenceStatus().load === "invalid"){
+        throw new Error("History does not match the committed show.");
+      }
       const obj = JSON.parse(raw);
-      undoStack = Array.isArray(obj?.undo) ? obj.undo : [];
-      redoStack = Array.isArray(obj?.redo) ? obj.redo : [];
-    }catch(_){}
+      if(!obj || !Array.isArray(obj.undo) || !Array.isArray(obj.redo) ||
+          [...obj.undo,...obj.redo].some(value => typeof value !== "string")){
+        throw new Error("Invalid history record.");
+      }
+      undoStack = obj.undo.slice(-HISTORY_LIMIT);
+      redoStack = obj.redo.slice(-HISTORY_LIMIT);
+      historyStatus = "ok";
+    }catch(error){
+      unpairedHistoryRaw = raw;
+      historyStatus = "unpaired";
+      console.warn("Saved undo/redo history not loaded:", error);
+    }
   }
   function saveHistory(){
     if(!OMJN.hasOperatorOwnership()) return;
     try{
+      if(unpairedHistoryRaw !== null){
+        const existing = localStorage.getItem(HISTORY_UNPAIRED_KEY);
+        if(existing !== null && existing !== unpairedHistoryRaw){
+          throw new Error("Another unpaired history record is already preserved.");
+        }
+        if(existing === null) localStorage.setItem(HISTORY_UNPAIRED_KEY, unpairedHistoryRaw);
+        if(localStorage.getItem(HISTORY_UNPAIRED_KEY) !== unpairedHistoryRaw){
+          throw new Error("Unable to preserve unpaired history.");
+        }
+        unpairedHistoryRaw = null;
+      }
+      // Write history before the identity marker. A crash or quota error
+      // between writes cannot cause an older pair to be accepted on reload.
       localStorage.setItem(HISTORY_KEY, JSON.stringify({ undo: undoStack.slice(-HISTORY_LIMIT), redo: redoStack.slice(-HISTORY_LIMIT) }));
-    }catch(_){}
+      localStorage.setItem(HISTORY_COMMIT_KEY, OMJN.getCommittedStateIdentity());
+      historyStatus = "ok";
+    }catch(error){
+      historyStatus = "failed";
+      console.warn("Undo/redo history could not be persisted:", error);
+    }
   }
   function pushUndoSnapshot(){
-    try{
-      undoStack.push(JSON.stringify(state));
-      if(undoStack.length > HISTORY_LIMIT) undoStack = undoStack.slice(-HISTORY_LIMIT);
-      redoStack = [];
-      saveHistory();
-    }catch(_){}
+    undoStack.push(JSON.stringify(state));
+    if(undoStack.length > HISTORY_LIMIT) undoStack = undoStack.slice(-HISTORY_LIMIT);
+    redoStack = [];
   }
   function applyHistory(nextJson, direction){
     if(!OMJN.hasOperatorOwnership()) return false;
     try{
-      const next = JSON.parse(nextJson);
+      const next = OMJN.prepareImportedState(JSON.parse(nextJson));
       const previousJson = JSON.stringify(state);
       isApplyingHistory = true;
       return setState(next, { afterCommit:() => {
@@ -502,10 +543,11 @@ setBgColor: document.getElementById("setBgColor"),
         if(direction === "redo"){ redoStack.pop(); undoStack.push(previousJson); }
         undoStack = undoStack.slice(-HISTORY_LIMIT);
         redoStack = redoStack.slice(-HISTORY_LIMIT);
-        saveHistory();
       }});
     }catch(error){
       console.warn("History entry could not be restored:", error);
+      historyStatus = "invalid-entry";
+      renderStatusBanner();
       return false;
     }finally{
       isApplyingHistory = false;
@@ -2023,9 +2065,37 @@ setBgColor: document.getElementById("setBgColor"),
     if(options.recordHistory && !isApplyingHistory) pushUndoSnapshot();
     state = next;
     if(typeof options.afterCommit === "function") options.afterCommit();
+    saveHistory();
     OMJN.applyThemeToDocument(document, state);
     render();
     return true;
+  }
+
+  // Each asynchronous editing intent is bound to the owner generation and
+  // committed revision at start. Do not apply it to a later show or owner.
+  function beginOperatorOperation(){
+    const session = OMJN.getOperatorSession();
+    if(session === null) throw new Error("Only the active Operator may edit the show.");
+    return {session, revision:OMJN.getCommittedRevision(), assets:[]};
+  }
+  function assertOperatorOperation(operation){
+    if(!OMJN.isOperatorSession(operation.session)) throw new Error("Operator control changed; retry the operation.");
+    if(operation.revision !== OMJN.getCommittedRevision()) throw new Error("Show changed while the operation was pending; retry.");
+  }
+  async function stageOperatorAsset(operation, assetId, blob){
+    assertOperatorOperation(operation);
+    operation.assets.push(assetId);
+    await OMJN.putAsset(assetId, blob, operation.session);
+    assertOperatorOperation(operation);
+  }
+  function discardUncommittedAssets(operation){
+    if(!operation || !OMJN.isOperatorSession(operation.session)) return;
+    // IDs are unique for staged uploads. Conservatively retain anything
+    // referenced by the current local or observed persisted snapshot.
+    const refs = JSON.stringify(state) + JSON.stringify(OMJN.loadState());
+    for(const id of operation.assets){
+      if(!refs.includes(id)) OMJN.deleteAsset(id, operation.session).catch(()=>{});
+    }
   }
 
   function cloneState(obj){
@@ -2417,7 +2487,9 @@ function escapeHtml(s){
     const p = getActiveCrowdPreset(cfg);
     const sec = clamp(parseInt(String(p?.autoHideSeconds ?? 0), 10) || 0, 0, 60);
     if(sec <= 0) return;
+    const session = OMJN.getOperatorSession();
     crowdAutoHideTimeout = setTimeout(() => {
+      if(!OMJN.isOperatorSession(session)) return;
       updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.enabled = false; }, { recordHistory:false });
     }, sec * 1000);
   }
@@ -3853,7 +3925,9 @@ function escapeHtml(s){
         const file = e.target.files?.[0];
         if(!file) return;
         try{
+          const operation = beginOperatorOperation();
           const text = await file.text();
+          assertOperatorOperation(operation);
           const imported = JSON.parse(text);
           if(!imported || typeof imported !== "object") throw new Error("Invalid file");
           updateState(s => {
@@ -5997,6 +6071,9 @@ function renderKPIs(nowMs = Date.now()){
     const persistence = OMJN.getPersistenceStatus();
     els.statusBanner.appendChild(mk(persistence.save === "failed" ? "SAVE FAILED — changes not persisted" : savedText, persistence.save === "failed" ? "bad" : ""));
     if(persistence.conflict) els.statusBanner.appendChild(mk("Saved show changed outside this Operator — reload before continuing", "bad"));
+    if(historyStatus === "failed") els.statusBanner.appendChild(mk("Undo history not saved — may be unavailable after reload", "warn"));
+    if(historyStatus === "unpaired") els.statusBanner.appendChild(mk("Saved undo history does not match this show — not restored", "warn"));
+    if(historyStatus === "invalid-entry") els.statusBanner.appendChild(mk("Invalid undo history entry — show unchanged", "warn"));
     if(persistence.load === "recovered") els.statusBanner.appendChild(mk("Recovered saved backup — verify queue and timer", "warn"));
     if(persistence.load === "invalid") els.statusBanner.appendChild(mk(persistence.invalidPreserved ? "Saved state invalid — original preserved; reset or import to continue" : "Saved state unavailable — check before continuing", "bad"));
     if(persistence.load === "replaced") els.statusBanner.appendChild(mk("Invalid saved state replaced — original preserved", "warn"));
@@ -7973,8 +8050,9 @@ function start(){
 
   async function importShowStateFile(file){
     if(!OMJN.hasOperatorOwnership()) throw new Error("Only the active Operator may import a show.");
+    const operation = beginOperatorOperation();
     const text = await file.text();
-    if(!OMJN.hasOperatorOwnership()) throw new Error("Operator control ended during import.");
+    assertOperatorOperation(operation);
     const parsed = OMJN.prepareImportedState(JSON.parse(text));
     OMJN.ensureHouseBandQueues(parsed);
     normalizeQueueSpecialSlots(parsed);
@@ -8523,7 +8601,15 @@ els.showTitle.addEventListener("input", () => {
     const request = OMJN.requestOperatorOwnership();
     renderOwnership();
     const active = await request;
-    if(active){
+    if(active && OMJN.hasOperatorOwnership()){
+      // Drafts belong to the previous ownership session, never to a new one.
+      closeInlineEdit();
+      closeAdModal();
+      closeIntermissionModal();
+      closeHbBuildModal();
+      closeSettingsModal();
+      hideQueueUndoNotice();
+      selectedId = null;
       state = OMJN.loadState({freshOwner:true});
       undoStack = [];
       redoStack = [];
