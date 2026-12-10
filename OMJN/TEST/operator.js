@@ -1966,17 +1966,17 @@ setBgColor: document.getElementById("setBgColor"),
   }
 
 
-  function publish(){
-    OMJN.publish(state);
+  function publish(options){
+    return OMJN.publish(state, options);
   }
 
-  function setState(next){
+  function setState(next, options){
     OMJN.ensureHouseBandQueues(next);
     normalizeQueueSpecialSlots(next);
 
     state = next;
     OMJN.applyThemeToDocument(document, state);
-    publish();
+    publish(options);
     render();
   }
 
@@ -5943,7 +5943,8 @@ function renderKPIs(nowMs = Date.now()){
     const persistence = OMJN.getPersistenceStatus();
     els.statusBanner.appendChild(mk(persistence.save === "failed" ? "SAVE FAILED — changes not persisted" : savedText, persistence.save === "failed" ? "bad" : ""));
     if(persistence.load === "recovered") els.statusBanner.appendChild(mk("Recovered saved backup — verify queue and timer", "warn"));
-    if(persistence.load === "invalid") els.statusBanner.appendChild(mk(persistence.invalidPreserved ? "Saved state invalid — original preserved" : "Saved state unavailable — check before continuing", "bad"));
+    if(persistence.load === "invalid") els.statusBanner.appendChild(mk(persistence.invalidPreserved ? "Saved state invalid — original preserved; reset or import to continue" : "Saved state unavailable — check before continuing", "bad"));
+    if(persistence.load === "replaced") els.statusBanner.appendChild(mk("Invalid saved state replaced — original preserved", "warn"));
     if(persistence.backup === "failed" || persistence.backup === "skipped") els.statusBanner.appendChild(mk("Recovery backup not updated", "warn"));
     els.statusBanner.appendChild(mk(`Queue: ${activeCount} active • ${doneCount} completed`));
   }
@@ -7849,7 +7850,7 @@ function start(){
     }
     // preserve show title
     fresh.showTitle = state.showTitle || fresh.showTitle;
-    setState(fresh);
+    setState(fresh, {replaceInvalid:true});
     selectedId = null;
   }
 
@@ -7922,7 +7923,7 @@ function start(){
     normalizeQueueSpecialSlots(parsed);
     // Persist exactly once before replacing the active state or clearing history.
     // Failed validation or persistence leaves the active show and history intact.
-    if(!OMJN.publish(parsed)) throw new Error("Unable to save imported show. Existing show retained.");
+    if(!OMJN.publish(parsed, {replaceInvalid:true})) throw new Error("Unable to save imported show. Existing show retained.");
 
     state = parsed;
     undoStack = [];
