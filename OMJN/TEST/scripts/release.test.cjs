@@ -13,6 +13,7 @@ function fixture(t) {
   const repo = path.join(temp,"repo");
   fs.mkdirSync(repo);
   git(repo,"init","-b","main");
+  git(repo,"remote","add","origin","https://github.com/Broskii09/OMJN.git");
   git(repo,"config","user.email","fixture@example.invalid");
   git(repo,"config","user.name","Release fixture");
   function put(name,content) {
@@ -155,4 +156,17 @@ test("stage blocks an active media manifest outside the approved candidate witho
   assert.throws(()=>stage(f.bundle,f.repo,"test",target,f.ref,f.result.manifestSha256),/Unlisted active manifest/);
   assert.equal(git(f.repo,"status","--porcelain"),"");
   assert.equal(fs.readFileSync(path.join(f.repo,"OMJN/TEST/site-version.json"),"utf8"),"stale marker");
+});
+
+
+test("release commands reject former shared repository and mismatched push remotes",t=>{
+  const f=fixture(t);
+  git(f.repo,"remote","set-url","origin","https://github.com/Broskii09/Broskii09.github.io.git");
+  assert.throws(()=>build(f.repo,f.ref,path.join(f.temp,"wrong-repo")),/Dedicated OMJN origin/);
+  git(f.repo,"checkout","-b","omjn-release-test-fixture");
+  assert.throws(()=>stage(f.bundle,f.repo,"test",f.ref,f.ref,f.result.manifestSha256),/Dedicated OMJN origin/);
+  git(f.repo,"remote","set-url","origin","https://github.com/Broskii09/OMJN.git");
+  git(f.repo,"remote","set-url","--push","origin","https://github.com/Broskii09/Broskii09.github.io.git");
+  assert.throws(()=>stage(f.bundle,f.repo,"test",f.ref,f.ref,f.result.manifestSha256),/Dedicated OMJN origin/);
+  assert.equal(git(f.repo,"status","--porcelain"),"");
 });
