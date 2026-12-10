@@ -776,7 +776,9 @@ if(!s.history) s.history = { undo:[], redo:[] };
   }
 
   function parseStoredState(raw){
-    return normalizeStateSnapshot(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    assertSnapshotShape(parsed, true);
+    return normalizeStateSnapshot(parsed);
   }
 
   // Never replace a quarantined record with another corrupt record. If storage
@@ -838,8 +840,10 @@ if(!s.history) s.history = { undo:[], redo:[] };
   }
 
   function saveState(state){
+    let raw;
     try{
-      const raw = JSON.stringify(state);
+      assertSnapshotShape(state, true);
+      raw = JSON.stringify(state);
       if(invalidPrimaryRaw !== null && localStorage.getItem(STORAGE_KEY) === invalidPrimaryRaw){
         persistence.invalidPreserved = preserveInvalidPrimary(invalidPrimaryRaw);
         if(!persistence.invalidPreserved) throw new Error("Cannot preserve invalid saved state; refusing to overwrite.");
@@ -853,7 +857,6 @@ if(!s.history) s.history = { undo:[], redo:[] };
     // A mirror is best-effort and bounded. Do not fail a successful primary
     // save merely because the optional recovery record cannot be written.
     try{
-      const raw = localStorage.getItem(STORAGE_KEY);
       if(raw && raw.length <= STATE_BACKUP_MAX_CHARS){
         assertSnapshotShape(JSON.parse(raw), true);
         localStorage.setItem(STATE_BACKUP_KEY, raw);
@@ -1467,7 +1470,19 @@ async function loadBitmapFromFile(f){
   let _onState = null;
   let _onCommand = null;
 
+  // Deduplicate modern command envelopes in each receiving page. This does
+  // not elect an Operator or guarantee exactly-once execution across reloads.
+  const receivedCommandIds = new Set();
+  const RECEIVED_COMMAND_LIMIT = 256;
   function deliverCommandMessage(d){
+    if(!d || d.type !== "CMD") return;
+    if(typeof d.id === "string" && d.id){
+      if(receivedCommandIds.has(d.id)) return;
+      receivedCommandIds.add(d.id);
+      if(receivedCommandIds.size > RECEIVED_COMMAND_LIMIT){
+        receivedCommandIds.delete(receivedCommandIds.values().next().value);
+      }
+    }
     try{
       void handleInternalSiteUpdateCommand(d);
     }catch(_){}
