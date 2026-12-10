@@ -596,6 +596,7 @@ operatorPrefs: { startGuard:true, endGuard:true, hotkeysEnabled:true, editCollap
   let expectedPrimaryRaw;
   let baselineOwnerSession = null;
   let committedRevision = 0;
+  let committedLineage = null;
   function getCommittedRevision(){ return committedRevision; }
   // A lightweight identity for pairing history with the exact primary bytes.
   // This is an accidental-mismatch detector, not a cryptographic signature.
@@ -881,6 +882,9 @@ if(!s.history) s.history = { undo:[], redo:[] };
   function parseStoredState(raw){
     const parsed = JSON.parse(raw);
     assertSnapshotShape(parsed, true);
+    if(parsed.stateLineage !== undefined && (typeof parsed.stateLineage !== "string" || !parsed.stateLineage || parsed.stateLineage.length > 128)){
+      throw new Error("Invalid persisted state lineage.");
+    }
     if(parsed.stateRevision !== undefined && (!Number.isSafeInteger(parsed.stateRevision) || parsed.stateRevision < 0)){
       throw new Error("Invalid persisted state revision.");
     }
@@ -908,7 +912,9 @@ if(!s.history) s.history = { undo:[], redo:[] };
         const legacy = APP_SCOPE === "prod" ? localStorage.getItem(LEGACY_STORAGE_KEY) : null;
         return legacy ? parseStoredState(legacy) : defaultState();
       }
-      return parseStoredState(raw);
+      const snapshot = parseStoredState(raw);
+      seedObserverCursor(raw, snapshot);
+      return snapshot;
     }catch(error){
       if(typeof raw === "string" && error.code !== "UNSUPPORTED_STATE_VERSION"){
         try{ const backup = localStorage.getItem(STATE_BACKUP_KEY); if(backup) return parseStoredState(backup); }catch(_){}
@@ -922,6 +928,7 @@ if(!s.history) s.history = { undo:[], redo:[] };
     if(options.freshOwner !== true || session === null || session === baselineOwnerSession) return observeState();
     baselineOwnerSession = session;
     committedRevision = 0;
+    committedLineage = null;
     {
       Object.assign(persistence, {load:"initial",save:"idle",backup:"idle",invalidPreserved:false,conflict:false});
       invalidPrimaryRaw = null;
@@ -945,6 +952,8 @@ if(!s.history) s.history = { undo:[], redo:[] };
           }catch(_){}
           persistence.load = "ok";
           committedRevision = revisionOf(migrated);
+          committedLineage = migrated.stateLineage || null;
+          if(expectedPrimaryRaw === legacy) rememberCanonical(legacy,migrated);
           return migrated;
         }
       }
@@ -955,6 +964,8 @@ if(!s.history) s.history = { undo:[], redo:[] };
       }
       const state = parseStoredState(raw);
       committedRevision = revisionOf(state);
+      committedLineage = state.stateLineage || null;
+      rememberCanonical(raw,state);
       lastValidatedPrimaryRaw = raw;
       if(persistence.load === "initial" || persistence.load === "empty") persistence.load = "ok";
       return state;
@@ -993,6 +1004,8 @@ if(!s.history) s.history = { undo:[], redo:[] };
     let replacingInvalid = false;
     const oldRevision = state?.stateRevision;
     const hadRevision = Object.prototype.hasOwnProperty.call(state || {}, "stateRevision");
+    const oldLineage = state?.stateLineage;
+    const hadLineage = Object.prototype.hasOwnProperty.call(state || {}, "stateLineage");
     try{
       if(!hasOperatorOwnership() || baselineOwnerSession !== getOperatorSession()) throw new Error("Only an initialized active Operator can save show state.");
       assertSnapshotShape(state, true);
@@ -1028,10 +1041,15 @@ if(!s.history) s.history = { undo:[], redo:[] };
       if(committedRevision >= Number.MAX_SAFE_INTEGER) throw new Error("State revision limit reached.");
       // Imported and historical revisions never rewind the current session.
       state.stateRevision = committedRevision + 1;
+      // An initial/migrated show or a recovery starts a fresh lineage.
+      // Imported and historical metadata never controls the live sequence.
+      state.stateLineage = committedLineage || uid("lineage");
       raw = JSON.stringify(state);
       localStorage.setItem(STORAGE_KEY, raw);
       committedRevision = state.stateRevision;
+      committedLineage = state.stateLineage;
       expectedPrimaryRaw = raw;
+      rememberCanonical(raw,state);
       persistence.conflict = false;
       lastValidatedPrimaryRaw = raw;
       invalidPrimaryRaw = null;
@@ -1041,6 +1059,8 @@ if(!s.history) s.history = { undo:[], redo:[] };
       if(state && typeof state === "object"){
         if(hadRevision) state.stateRevision = oldRevision;
         else delete state.stateRevision;
+        if(hadLineage) state.stateLineage = oldLineage;
+        else delete state.stateLineage;
       }
       persistence.save = "failed";
       throw error;
@@ -1674,10 +1694,80 @@ async function loadBitmapFromFile(f){
     return { blob, meta: { mime: blob?.type || outMime, w, h, bytes, createdAt: now() } };
   }
   // ---- BroadcastChannel pub/sub ----
-  const bc = ("BroadcastChannel" in window) ? new BroadcastChannel(CHANNEL_NAME) : null;
+  let bc = null;
+  try{ if(typeof window.BroadcastChannel === "function") bc = new BroadcastChannel(CHANNEL_NAME); }
+  catch(error){ console.warn("BroadcastChannel unavailable; using storage events:",error); }
 
   let _onState = null;
   let _onCommand = null;
+
+  // State transport carries notifications, not authority. A delayed event
+  // can only cause a read of the currently persisted canonical snapshot.
+  let observedRaw;
+  let observedLineage = null;
+  let observedRevision = 0;
+  const retiredLineages = new Set();
+  const syncStatus = {status:"initial",revision:0,lineage:null,applied:0,duplicates:0,conflicts:0};
+  function getSyncStatus(){ return {...syncStatus}; }
+  function rememberCanonical(raw,snapshot){
+    const lineage = snapshot.stateLineage || null;
+    if(observedLineage && lineage !== observedLineage){
+      retiredLineages.add(observedLineage);
+      if(retiredLineages.size > 32) retiredLineages.delete(retiredLineages.values().next().value);
+    }
+    retiredLineages.delete(lineage);
+    observedRaw = raw;
+    observedLineage = lineage;
+    observedRevision = revisionOf(snapshot);
+    Object.assign(syncStatus,{status:"current",revision:observedRevision,lineage});
+  }
+  function seedObserverCursor(raw,snapshot){
+    // Normal diagnostic reads never advance an existing subscription cursor.
+    if(observedRaw === undefined && !_onState) rememberCanonical(raw,snapshot);
+  }
+  function reconcileState(){
+    if(typeof _onState !== "function" || hasOperatorOwnership()) return false;
+    let raw, snapshot;
+    try{
+      raw = localStorage.getItem(STORAGE_KEY);
+      if(raw === null){ syncStatus.status="missing"; return false; }
+      if(raw === observedRaw){
+        syncStatus.status="current";
+        syncStatus.duplicates++;
+        return false;
+      }
+      snapshot = parseStoredState(raw);
+    }catch(_){ syncStatus.status="unavailable"; return false; }
+    const lineage = snapshot.stateLineage || null;
+    const revision = revisionOf(snapshot);
+    if(observedLineage && (!lineage || retiredLineages.has(lineage) ||
+        (lineage === observedLineage && revision <= observedRevision))){
+      syncStatus.status="conflict";
+      syncStatus.conflicts++;
+      return false;
+    }
+    // Legacy snapshots are accepted before the first versioned lineage.
+    // A fresh recovery lineage may have a lower numeric revision.
+    try{
+      _onState(snapshot);
+      rememberCanonical(raw,snapshot);
+      syncStatus.applied++;
+      return true;
+    }catch(error){
+      syncStatus.status="render-error";
+      console.error("State reconciliation failed:",error);
+      return false;
+    }
+  }
+
+  window.addEventListener("storage",event=>{
+    if(event.key === STORAGE_KEY || event.key === null) reconcileState();
+  });
+  window.addEventListener("pageshow",reconcileState);
+  document.addEventListener("visibilitychange",()=>{
+    if(!document.hidden) reconcileState();
+  });
+  window.addEventListener("focus",reconcileState);
 
   // Deduplicate modern command envelopes in each receiving page. This does
   // not elect an Operator or guarantee exactly-once execution across reloads.
@@ -1703,9 +1793,7 @@ async function loadBitmapFromFile(f){
   if(bc){
     bc.onmessage = (ev) => {
       const d = ev?.data || {};
-      if(d.type === "STATE" && d.payload && typeof _onState === "function"){
-        _onState(d.payload);
-      }
+      if(d.type === "STATE") reconcileState();
       deliverCommandMessage(d);
     };
   }
@@ -1727,7 +1815,7 @@ async function loadBitmapFromFile(f){
       return false;
     }
     // The successful primary write already delivers the storage fallback.
-    try{ if(bc) bc.postMessage({ type:"STATE", payload: state }); }
+    try{ if(bc) bc.postMessage({ type:"STATE", lineage:state.stateLineage, revision:state.stateRevision, payload: state }); }
     catch(e){ console.error("State broadcast failed:", e); }
     return true;
   }
@@ -1750,11 +1838,7 @@ async function loadBitmapFromFile(f){
 
   function subscribe(onState){
     _onState = onState;
-    window.addEventListener("storage", (e) => {
-      if(e.key === STORAGE_KEY && e.newValue){
-        try{ onState(JSON.parse(e.newValue)); } catch(_){}
-      }
-    });
+    reconcileState();
   }
 
   function subscribeCommand(onCmd){
@@ -1922,7 +2006,7 @@ async function loadBitmapFromFile(f){
   return {
     appScope: APP_SCOPE, scopedKey, isAdSlotType, isAllStarJamSlotType, ensureFormA11y,
     uid, defaultState, loadState, saveState, publish, subscribe, sendCommand, subscribeCommand,
-    prepareImportedState, getPersistenceStatus,
+    prepareImportedState, getPersistenceStatus, getSyncStatus, reconcileState,
     requestOperatorOwnership, releaseOperatorOwnership, hasOperatorOwnership, getOperatorOwnershipStatus,
     getOperatorSession, isOperatorSession, getCommittedRevision, getCommittedStateIdentity,
     getSlotType, effectiveMinutes, getSlotOriginalScheduledDurationMs, getSlotScheduleAdjustmentMs, getSlotEffectiveScheduledDurationMs, displaySlotTypeLabel, normalizeSlot,
