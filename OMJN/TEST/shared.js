@@ -36,6 +36,8 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
   let pendingOwnerResolve = null;
   let pendingOwnerRequest = null;
   const ownerMediaTransactions = new Set();
+  const OWNER_TOKEN_KEY = scopedKey("operator.owner.token.v1");
+  let ownerToken = null;
 
   function getOperatorOwnershipStatus(){ return operatorOwnership; }
   function hasOperatorOwnership(){ return operatorOwnership === "active"; }
@@ -82,6 +84,8 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
 
   function releaseOperatorOwnership(){
     ++operatorAttempt;
+    try{ if(ownerToken && localStorage.getItem(OWNER_TOKEN_KEY) === ownerToken) localStorage.removeItem(OWNER_TOKEN_KEY); }catch(_){}
+    ownerToken = null;
     // Abort uncommitted media transactions before relinquishing authority.
     for(const tx of ownerMediaTransactions){ try{ tx.abort(); }catch(_){} }
     ownerMediaTransactions.clear();
@@ -927,6 +931,8 @@ if(!s.history) s.history = { undo:[], redo:[] };
     const session = getOperatorSession();
     if(options.freshOwner !== true || session === null || session === baselineOwnerSession) return observeState();
     baselineOwnerSession = session;
+    ownerToken = uid("owner");
+    try{ localStorage.setItem(OWNER_TOKEN_KEY,ownerToken); }catch(_){ /* lock still authoritative */ }
     committedRevision = 0;
     committedLineage = null;
     {
@@ -1769,38 +1775,94 @@ async function loadBitmapFromFile(f){
   });
   window.addEventListener("focus",reconcileState);
 
-  // Deduplicate modern command envelopes in each receiving page. This does
-  // not elect an Operator or guarantee exactly-once execution across reloads.
-  const receivedCommandIds = new Set();
+  // The same command ID travels over both transports. Internal site-update
+  // broadcasts remain independent of Operator authority.
+  const ACK_KEY = scopedKey("command.ack.v1");
+  const COMMAND_TTL_MS = 15000;
+  const ACK_TIMEOUT_MS = 5000;
   const RECEIVED_COMMAND_LIMIT = 256;
+  const internalIds = new Set();
+  const commandResults = new Map();
+  const pendingCommands = new Map();
+  function isSiteCommand(cmd){ return cmd === SITE_UPDATE_COMMAND_CHECK || cmd === SITE_UPDATE_COMMAND_PROMPT; }
+  function isOperatorCommand(cmd){ return cmd === "AD_ENDED" || /^OPERATOR_/.test(cmd); }
+  function sendViaTransports(key,message){
+    let count=0;
+    try{ if(bc){ bc.postMessage(message); count++; } }catch(error){console.warn("Command broadcast unavailable:",error);}
+    try{ localStorage.setItem(key,JSON.stringify(message)); count++; }catch(error){console.warn("Command storage transport unavailable:",error);}
+    return count;
+  }
+  function receiveAck(ack){
+    if(ack?.type !== "ACK" || ack.protocol !== 1 || !["applied","rejected","unknown"].includes(ack.status)) return;
+    const pending = pendingCommands.get(ack.id);
+    if(!pending || ack.cmd !== pending.cmd || ack.owner !== pending.owner) return;
+    pending.finish(ack);
+  }
   function deliverCommandMessage(d){
-    if(!d || d.type !== "CMD") return;
-    if(typeof d.id === "string" && d.id){
-      if(receivedCommandIds.has(d.id)) return;
-      receivedCommandIds.add(d.id);
-      if(receivedCommandIds.size > RECEIVED_COMMAND_LIMIT){
-        receivedCommandIds.delete(receivedCommandIds.values().next().value);
+    if(!d || d.type !== "CMD" || typeof d.cmd !== "string") return;
+    const id = typeof d.id === "string" && d.id.length <= 200 && d.id ? d.id : null;
+    if(isSiteCommand(d.cmd)){
+      if(id && internalIds.has(id)) return;
+      if(id){
+        internalIds.add(id);
+        if(internalIds.size>RECEIVED_COMMAND_LIMIT) internalIds.delete(internalIds.values().next().value);
       }
+      void handleInternalSiteUpdateCommand(d).catch(error=>console.warn("Site update command failed:",error));
+      return;
     }
+    if(!isOperatorCommand(d.cmd) || !hasOperatorOwnership() ||
+        baselineOwnerSession !== getOperatorSession() || typeof _onCommand !== "function") return;
+    const modern = d.protocol === 1;
+    // A stale target is never redirected to a newly acquired owner. Legacy
+    // senders are accepted without a target but cannot get modern guarantees.
+    if(modern && (!id || !ownerToken || d.owner !== ownerToken)) return;
+    if(id && commandResults.has(id)){
+      const prior=commandResults.get(id);
+      if(modern && prior?.owner === ownerToken && prior.cmd === d.cmd) sendViaTransports(ACK_KEY,prior);
+      return;
+    }
+    if(modern && (!Number.isFinite(d.at) || now()-d.at>COMMAND_TTL_MS || d.at-now()>COMMAND_TTL_MS)) return;
+    // Fail closed rather than evict a still-live modern receipt and replay a
+    // non-idempotent action. Expired receipts are safe to remove because old
+    // modern messages fail the TTL check. Legacy IDs have only bounded dedup.
+    for(const [key,receipt] of commandResults){
+      if(now()-receipt.receivedAt>2*COMMAND_TTL_MS) commandResults.delete(key);
+    }
+    if(commandResults.size>=RECEIVED_COMMAND_LIMIT){
+      if(modern) sendViaTransports(ACK_KEY,{type:"ACK",protocol:1,id,cmd:d.cmd,owner:ownerToken,status:"rejected",reason:"command capacity reached",revision:committedRevision,lineage:committedLineage});
+      return;
+    }
+    let status="rejected",reason="no applicable change";
+    const before=committedRevision;
     try{
-      void handleInternalSiteUpdateCommand(d);
-    }catch(_){}
-    if(d && d.type === "CMD" && typeof _onCommand === "function"){
       _onCommand(d);
+      if(committedRevision>before){status="applied";reason="committed";}
+      else if(persistence.save==="failed"){reason="state save failed";}
+    }catch(error){
+      if(committedRevision>before){status="applied";reason="committed; UI follow-up failed";}
+      else {status="unknown";reason="command handler error";}
+      console.error("Operator command failed:",error);
     }
+    const ack={type:"ACK",protocol:1,id,cmd:d.cmd,owner:ownerToken,status,reason,revision:committedRevision,lineage:committedLineage,receivedAt:now()};
+    if(id) commandResults.set(id,ack);
+    if(modern) sendViaTransports(ACK_KEY,ack);
   }
 
   if(bc){
     bc.onmessage = (ev) => {
       const d = ev?.data || {};
       if(d.type === "STATE") reconcileState();
-      deliverCommandMessage(d);
+      else if(d.type === "ACK") receiveAck(d);
+      else deliverCommandMessage(d);
     };
   }
 
   window.addEventListener("storage", (e) => {
-    if(e.key !== COMMAND_KEY || !e.newValue) return;
-    try{ deliverCommandMessage(JSON.parse(e.newValue)); }catch(_){}
+    if(!e.newValue) return;
+    try{
+      if(e.key === COMMAND_KEY) deliverCommandMessage(JSON.parse(e.newValue));
+      else if(e.key === ACK_KEY) receiveAck(JSON.parse(e.newValue));
+    }catch(_){}
   });
 
   function publish(state, options = {}){
@@ -1821,19 +1883,26 @@ async function loadBitmapFromFile(f){
   }
 
   function sendCommand(cmd, payload){
-    try{
-      const msg = {
-        type:"CMD",
-        cmd: String(cmd || ""),
-        payload: (payload === undefined ? null : payload),
-        id: uid("cmd"),
-        at: now()
-      };
-      if(bc) bc.postMessage(msg);
-      else localStorage.setItem(COMMAND_KEY, JSON.stringify(msg));
-    }catch(e){
-      console.error("Command send failed:", e);
+    const msg={type:"CMD",cmd:String(cmd||""),payload:payload===undefined?null:payload,id:uid("cmd"),at:now()};
+    if(!isOperatorCommand(msg.cmd)){
+      sendViaTransports(COMMAND_KEY,msg);
+      return Promise.resolve({status:"sent",id:msg.id});
     }
+    msg.protocol=1;
+    try{msg.owner=localStorage.getItem(OWNER_TOKEN_KEY);}catch(_){msg.owner=null;}
+    if(!msg.owner) return Promise.resolve({status:"unknown",id:msg.id,reason:"no active Operator address"});
+    if(pendingCommands.size>=64) return Promise.resolve({status:"rejected",id:msg.id,reason:"too many pending commands"});
+    return new Promise(resolve=>{
+      let timer;
+      const finish=ack=>{
+        clearTimeout(timer);
+        pendingCommands.delete(msg.id);
+        resolve(ack);
+      };
+      pendingCommands.set(msg.id,{cmd:msg.cmd,owner:msg.owner,finish});
+      timer=setTimeout(()=>finish({status:"unknown",id:msg.id,reason:"acknowledgment timed out"}),ACK_TIMEOUT_MS);
+      if(!sendViaTransports(COMMAND_KEY,msg)) finish({status:"unknown",id:msg.id,reason:"transport unavailable"});
+    });
   }
 
   function subscribe(onState){
