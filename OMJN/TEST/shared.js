@@ -1684,6 +1684,54 @@ function houseBandActiveMembersByCategory(state){
     });
   }
 
+  // Read-only bounded inventory. Blob sizes are logical payload sizes, not
+  // disk allocation; cursor enumeration avoids reading all payload bytes.
+  async function getAssetStorageSummary(){
+    const db=await openAssetDB();
+    return new Promise((resolve,reject)=>{
+      const summary={count:0,bytes:0,unknown:0,truncated:false};
+      try{
+        const tx=db.transaction(ASSET_DB.store,"readonly"),req=tx.objectStore(ASSET_DB.store).openCursor();
+        req.onsuccess=()=>{
+          const cursor=req.result;if(!cursor)return;
+          if(summary.count>=4096){summary.truncated=true;return;}
+          summary.count++;
+          if(cursor.value instanceof Blob)summary.bytes+=cursor.value.size;
+          else summary.unknown++;
+          cursor.continue();
+        };
+        tx.oncomplete=()=>{db.close();resolve(summary);};
+        tx.onabort=()=>{db.close();reject(tx.error||Error("Media capacity scan aborted."));};
+      }catch(error){db.close();reject(error);}
+    });
+  }
+  async function getStorageCapacity(){
+    const result={origin:null,persistent:null,local:null,media:null};
+    try{
+      const estimate=await navigator.storage?.estimate?.();
+      if(Number.isFinite(estimate?.usage)&&estimate.usage>=0&&Number.isFinite(estimate?.quota)&&estimate.quota>0){
+        result.origin={usage:estimate.usage,quota:estimate.quota,available:Math.max(0,estimate.quota-estimate.usage)};
+      }
+    }catch(_){}
+    try{
+      const persisted=await navigator.storage?.persisted?.();
+      if(typeof persisted==="boolean")result.persistent=persisted;
+    }catch(_){}
+    try{
+      const scope=scopedKey(""),local={keys:0,codeUnits:0,primary:0,history:0};
+      for(let i=0;i<localStorage.length;i++){
+        const key=localStorage.key(i);if(!key?.startsWith(scope))continue;
+        const value=localStorage.getItem(key);if(value===null)continue;
+        local.keys++;local.codeUnits+=key.length+value.length;
+        if(key===STORAGE_KEY)local.primary=value.length;
+        if(key===scopedKey("operator.history.v1"))local.history=value.length;
+      }
+      result.local=local;
+    }catch(_){}
+    try{result.media=await getAssetStorageSummary();}catch(_){}
+    return result;
+  }
+
   function deleteAsset(assetId, session = getOperatorSession(), canDelete){
     return writeAsset(assetId, null, true, session, canDelete);
   }
@@ -1802,6 +1850,8 @@ function houseBandActiveMembersByCategory(state){
         entries.push({id,blob});
       }
       state.assetsIndex=index;
+      validateJSON(state);
+      assert(encoder.encode(JSON.stringify(state)).length<=LIMITS.state,"Remapped show exceeds archive state limit.");
       return {state,entries};
     }
     return Object.freeze({encode,decode,remap,limits:LIMITS});
@@ -1865,8 +1915,9 @@ function houseBandActiveMembersByCategory(state){
     const db=await openAssetDB();
     try{check();}catch(error){db.close();throw error;}
     return new Promise((resolve,reject)=>{
-      let tx;
+      let tx,stagingError=null,settled=false;
       const finish=error=>{
+        if(settled)return;settled=true;
         if(tx)ownerMediaTransactions.delete(tx);
         db.close();
         if(error){reject(error);return;}
@@ -1874,13 +1925,16 @@ function houseBandActiveMembersByCategory(state){
       };
       try{
         tx=db.transaction(ASSET_DB.store,"readwrite");ownerMediaTransactions.add(tx);
-        tx.oncomplete=()=>finish(null);
-        tx.onabort=()=>finish(tx.error||Error("Archive media transaction aborted."));
+        tx.oncomplete=()=>finish(stagingError);
+        tx.onabort=()=>finish(stagingError||tx.error||Error("Archive media transaction aborted."));
         const store=tx.objectStore(ASSET_DB.store);
         for(const entry of entries)store.add(entry.blob,entry.id);
       }catch(error){
-        if(tx){try{tx.abort();}catch(_){}}
-        finish(error);
+        stagingError=error;
+        // Wait for the transaction's terminal event before reporting a
+        // synchronous request failure; no caller may infer partial success.
+        if(tx){try{tx.abort();}catch(_){finish(error);}}
+        else finish(error);
       }
     });
   }
@@ -2347,7 +2401,7 @@ async function loadBitmapFromFile(f){
 
     computeNextTwo, computeNextThree, computeCurrent, computeTimer,
     openAssetDB, putAsset, getAsset, listAssetKeys, deleteAsset, compressImageFile, mediaReferences,
-    showArchiveCodec, freezeArchiveShow, prepareSafeArchiveRestore, stageArchiveAssets, restoreShowArchive,
+    showArchiveCodec, freezeArchiveShow, prepareSafeArchiveRestore, stageArchiveAssets, restoreShowArchive, getStorageCapacity,
     formatMMSS, sanitizeText, applyThemeToDocument,
     getSiteVersion, getLatestSiteVersion,
     getSiteUpdateStatus, checkForSiteUpdateNow, resetSiteUpdateDismissal, promptOpenTabsToRefresh

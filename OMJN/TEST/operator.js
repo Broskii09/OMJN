@@ -642,6 +642,37 @@ setBgColor: document.getElementById("setBgColor"),
       button.disabled = false;
     }
   }
+  async function scanStorageCapacity(){
+    const button=document.getElementById("btnScanStorageCapacity"),output=document.getElementById("storageCapacityStatus");
+    if(!button||!output||!OMJN.hasOperatorOwnership())return;
+    const session=OMJN.getOperatorSession(),revision=OMJN.getCommittedRevision();
+    const mib=bytes=>(bytes/1048576).toFixed(2)+" MiB";
+    button.disabled=true;output.textContent="Checking browser storage capacity…";
+    try{
+      const s=await OMJN.getStorageCapacity();
+      if(!OMJN.isOperatorSession(session)||OMJN.getCommittedRevision()!==revision){output.textContent="Show or Operator changed during scan. Scan again.";return;}
+      const lines=[];
+      if(s.origin){
+        lines.push("Browser origin estimate: "+mib(s.origin.usage)+" used / "+mib(s.origin.quota)+" quota",
+          "Estimated origin headroom: "+mib(s.origin.available));
+        if(s.origin.usage/s.origin.quota>=0.8)lines.push("Warning: estimated origin usage is at least 80% of quota.");
+      }else lines.push("Browser origin estimate unavailable.");
+      lines.push("Persistent storage: "+(s.persistent===null?"unknown":s.persistent?"granted":"not granted"));
+      if(s.local){
+        lines.push("OMJN scoped localStorage: "+s.local.keys+" keys, "+s.local.codeUnits+" UTF-16 code units (approx. "+mib(s.local.codeUnits*2)+")",
+          "Primary show: "+s.local.primary+" code units; undo/redo: "+s.local.history+" code units");
+        if(s.local.primary>256*1024)lines.push("Warning: primary exceeds the automatic recovery mirror limit.");
+      }else lines.push("OMJN scoped localStorage size unavailable.");
+      if(s.media){
+        lines.push("OMJN local media: "+(s.media.truncated?"at least ":"")+s.media.count+" records, "+mib(s.media.bytes)+" known payload bytes");
+        if(s.media.unknown||s.media.truncated)lines.push("Media size inventory incomplete; unknown records: "+s.media.unknown+".");
+      }else lines.push("OMJN media size unavailable.");
+      lines.push("Estimates are advisory, shared by the origin, and exclude localStorage quota guarantees. No storage changed or deleted.");
+      output.textContent=lines.join("\n");
+    }catch(error){output.textContent="Capacity scan unavailable: "+(error?.message||String(error));}
+    finally{button.disabled=false;}
+  }
+
   function exportHistoryRecovery(){
     if(!OMJN.hasOperatorOwnership()) return;
     try{
@@ -4109,6 +4140,7 @@ function escapeHtml(s){
     }
 
     document.getElementById("btnScanAssetInventory")?.addEventListener("click",()=>{ void scanAssetInventory(); });
+    document.getElementById("btnScanStorageCapacity")?.addEventListener("click",()=>{void scanStorageCapacity();});
     document.getElementById("btnExportHistoryRecovery")?.addEventListener("click",exportHistoryRecovery);
     document.getElementById("btnExportShowArchive")?.addEventListener("click",()=>{void exportShowArchiveFile();});
     document.getElementById("btnImportShowArchive")?.addEventListener("click",()=>document.getElementById("showArchiveFile")?.click());
