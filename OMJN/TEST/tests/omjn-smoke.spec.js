@@ -1082,3 +1082,116 @@ test.describe("OMJN Phase 3B transaction UI closeout",()=>{
     expect(await page.evaluate(()=>OMJN.loadState().queue.filter(s=>s.displayName==="Legacy Retry").length)).toBe(1);
   });
 });
+
+test.describe("OMJN Phase 3C canonical state synchronization",()=>{
+  const primary="omjn.test.showState.v1";
+  const backup="omjn.test.showState.lastGood.v1";
+  async function owner(page){
+    await page.goto("operator.html");
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    await addPerformerFromFirstOpenSlot(page,"Canonical Sync Performer");
+  }
+  async function raw(page){return page.evaluate(key=>localStorage.getItem(key),primary);}
+  async function hint(page,payload){
+    await page.evaluate(payload=>{
+      const channel=new BroadcastChannel("omjn_test_channel_v1");
+      channel.postMessage({type:"STATE",payload});
+      channel.close();
+    },payload);
+  }
+  async function current(page,snapshot){
+    await expect.poll(()=>page.evaluate(()=>OMJN.getSyncStatus().revision)).toBe(snapshot.stateRevision);
+    await expect.poll(()=>page.evaluate(()=>OMJN.getSyncStatus().lineage)).toBe(snapshot.stateLineage);
+  }
+
+  test("dual state notifications render once and stale BroadcastChannel payload cannot rewind Viewer",async({page,context})=>{
+    await owner(page);
+    const earlier=JSON.parse(await raw(page));
+    expect(earlier.stateLineage).toBeTruthy();
+    const viewer=await openViewerPage(context,[]);
+    await current(viewer,earlier);
+    const applied=await viewer.evaluate(()=>OMJN.getSyncStatus().applied);
+    await startNextPerformer(page);
+    const latest=JSON.parse(await raw(page));
+    await current(viewer,latest);
+    await expect(viewer.locator("#nowName")).toContainText("Canonical Sync Performer");
+    await expect.poll(()=>viewer.evaluate(()=>OMJN.getSyncStatus().applied)).toBe(applied+1);
+    const duplicateCount=await viewer.evaluate(()=>OMJN.getSyncStatus().duplicates);
+    await hint(page,earlier);
+    await hint(page,latest);
+    await expect.poll(()=>viewer.evaluate(()=>OMJN.getSyncStatus().duplicates)).toBeGreaterThan(duplicateCount);
+    await expect(viewer.locator("#nowName")).toContainText("Canonical Sync Performer");
+    expect(await viewer.evaluate(()=>OMJN.getSyncStatus().applied)).toBe(applied+1);
+    await current(viewer,latest);
+  });
+
+  test("same-lineage rollback and same-revision conflict are rejected from canonical storage",async({page,context})=>{
+    await owner(page);
+    const earlier=await raw(page);
+    await startNextPerformer(page);
+    const latestRaw=await raw(page);
+    const latest=JSON.parse(latestRaw);
+    const viewer=await openViewerPage(context,[]);
+    await current(viewer,latest);
+    for(const candidate of [earlier,JSON.stringify({...latest,phase:"SPLASH",currentSlotId:null})]){
+      const before=await viewer.evaluate(()=>OMJN.getSyncStatus().conflicts);
+      await page.evaluate(({primary,candidate})=>localStorage.setItem(primary,candidate),{primary,candidate});
+      await expect.poll(()=>viewer.evaluate(()=>OMJN.getSyncStatus().conflicts)).toBeGreaterThan(before);
+      await current(viewer,latest);
+      await expect(viewer.locator("#nowName")).toContainText("Canonical Sync Performer");
+    }
+    await page.evaluate(({primary,latestRaw})=>localStorage.setItem(primary,latestRaw),{primary,latestRaw});
+    await expect.poll(()=>viewer.evaluate(()=>OMJN.getSyncStatus().status)).toBe("current");
+  });
+
+  test("restored window reconciles missed notifications and retains last valid view when primary is absent or invalid",async({page,context})=>{
+    await owner(page);
+    const viewer=await context.newPage();
+    await viewer.addInitScript(()=>{
+      Object.defineProperty(window,"BroadcastChannel",{configurable:true,value:undefined});
+      window.addEventListener("storage",e=>e.stopImmediatePropagation());
+    });
+    await viewer.goto("viewer.html");
+    const earlier=JSON.parse(await raw(page));
+    await current(viewer,earlier);
+    await startNextPerformer(page);
+    const latest=JSON.parse(await raw(page));
+    await viewer.evaluate(()=>window.dispatchEvent(new PageTransitionEvent("pageshow",{persisted:true})));
+    await current(viewer,latest);
+    await expect(viewer.locator("#nowName")).toContainText("Canonical Sync Performer");
+    for(const candidate of [null,'{"queue":"invalid"}']){
+      await page.evaluate(({primary,candidate})=>candidate===null?localStorage.removeItem(primary):localStorage.setItem(primary,candidate),{primary,candidate});
+      await viewer.evaluate(()=>window.dispatchEvent(new Event("focus")));
+      await expect.poll(()=>viewer.evaluate(()=>OMJN.getSyncStatus().status)).toBe(candidate===null?"missing":"unavailable");
+      await expect(viewer.locator("#nowName")).toContainText("Canonical Sync Performer");
+      await current(viewer,latest);
+    }
+  });
+
+  test("recovered lower revision begins new lineage and rejects retired lineage replay",async({page,context})=>{
+    await owner(page);
+    const oldRaw=await raw(page);
+    await startNextPerformer(page);
+    await page.locator("#btnPauseResume").click();
+    const latestRaw=await raw(page);
+    const latest=JSON.parse(latestRaw);
+    const viewer=await openViewerPage(context,[]);
+    await current(viewer,latest);
+    // Rehearse an older mirror and corrupt primary, then reacquire the owner.
+    await page.evaluate(({primary,backup,oldRaw})=>{
+      localStorage.setItem(backup,oldRaw);
+      localStorage.setItem(primary,'{"queue":"broken"}');
+    },{primary,backup,oldRaw});
+    await page.reload();
+    await expect(page.locator("#statusBanner")).toContainText("Recovered saved backup");
+    const restored=await page.evaluate(()=>OMJN.publish(OMJN.loadState()));
+    expect(restored).toBe(true);
+    const recovered=JSON.parse(await raw(page));
+    expect(recovered.stateLineage).not.toBe(latest.stateLineage);
+    expect(recovered.stateRevision).toBeLessThan(latest.stateRevision);
+    await current(viewer,recovered);
+    await page.evaluate(({primary,latestRaw})=>localStorage.setItem(primary,latestRaw),{primary,latestRaw});
+    await expect.poll(()=>viewer.evaluate(()=>OMJN.getSyncStatus().status)).toBe("conflict");
+    await current(viewer,recovered);
+  });
+});
