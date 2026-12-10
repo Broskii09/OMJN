@@ -4,6 +4,8 @@
  */
 const OMJN = (() => {
   const LEGACY_STORAGE_KEY = "omjn.showState.v1";
+  // Release tooling stamps the exact source commit into packaged shared.js.
+  const LOADED_RELEASE_SOURCE = "__OMJN_RELEASE_SOURCE__";
 
 // Scope storage by path so /OMJN and /OMJN/TEST don't share state.
 // GitHub Pages uses a single origin (broskii09.github.io), and Web Storage + IndexedDB + BroadcastChannel
@@ -120,6 +122,79 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
   let siteVersionLastError = "";
   let siteVersionLastReason = "";
 
+  const TAB_DIAGNOSTIC_PREFIX=scopedKey("tabDiagnostics.v1.");
+  const TAB_DIAGNOSTIC_TTL=8000, TAB_DIAGNOSTIC_LIMIT=64;
+  const runtimeProtocol="omjn-3f2", tabId=uid("tab");
+  const tabRole=(()=>{const p=String(location.pathname).split("/").pop().toLowerCase();return p==="operator.html"?"operator":p==="viewer.html"?"viewer":p==="soundboard.html"?"soundboard":"landing";})();
+  let diagnosticProvider=null, diagnosticSuspended=false, refreshGuard=null;
+  function getLoadedReleaseSource(){return /^[a-f0-9]{40}$/.test(LOADED_RELEASE_SOURCE)?LOADED_RELEASE_SOURCE:"";}
+  function markerSource(version){return /^([a-f0-9]{40})-[a-f0-9]{16}-(test|prod)$/.exec(String(version||""))?.[1]||"";}
+  function loadedSourceMismatch(){const loaded=getLoadedReleaseSource(),latest=markerSource(siteVersionLatest);return !!(loaded&&latest&&loaded!==latest);}
+  function getRefreshSafety(){
+    try{
+      const raw=localStorage.getItem(STORAGE_KEY);
+      if(raw!==null){
+        const s=JSON.parse(raw);assertSnapshotShape(s,true);
+        if(s.phase!=="SPLASH"||s.currentSlotId!=null||s.timer?.running!==false)return {safe:false,reason:"Wait until the show is off air (Splash)."};
+        if(s.viewerPrefs?.crowdPrompts?.enabled)return {safe:false,reason:"Turn off the active Crowd Prompt first."};
+      }else if(localStorage.getItem(STATE_BACKUP_KEY)!==null||localStorage.getItem(STATE_INVALID_KEY)!==null){
+        return {safe:false,reason:"Saved show unavailable; verify recovery before refreshing."};
+      }
+      if(hasOperatorOwnership()&&(persistence.save==="failed"||persistence.conflict))return {safe:false,reason:"Resolve the saved-state warning before refreshing."};
+      if(ownerMediaTransactions.size||pendingCommands.size)return {safe:false,reason:"Wait for pending media or remote commands."};
+      if(refreshGuard){const reason=refreshGuard();if(reason)return {safe:false,reason:String(reason)};}
+      return {safe:true,reason:"Off air; refresh manually when ready."};
+    }catch(_){return {safe:false,reason:"Show or local operation status unknown; verify before refreshing."};}
+  }
+  function setRefreshGuard(guard){refreshGuard=typeof guard==="function"?guard:null;updateRefreshSafety();}
+  function updateRefreshSafety(){
+    if(!siteUpdatePrompt||siteUpdatePrompt.hidden)return;
+    const s=getRefreshSafety(),button=siteUpdatePrompt.querySelector('[data-action="refresh"]'),note=siteUpdatePrompt.querySelector('[data-role="safety"]');
+    if(button){button.disabled=!s.safe;button.title=s.reason;}
+    if(note&&note.textContent!==s.reason)note.textContent=s.reason;
+  }
+  function writeTabDiagnostic(){
+    if(diagnosticSuspended)return;
+    try{
+      const info={id:tabId,role:tabRole,at:now(),visible:!document.hidden,runtimeProtocol,
+        loadedSource:getLoadedReleaseSource(),observedVersion:siteVersionBaseline,latestVersion:siteVersionLatest,
+        detail:diagnosticProvider?diagnosticProvider():null};
+      const raw=JSON.stringify(info);if(raw.length<=4096)localStorage.setItem(TAB_DIAGNOSTIC_PREFIX+tabId,raw);
+    }catch(_){}
+  }
+  function setTabDiagnosticProvider(provider){diagnosticProvider=typeof provider==="function"?provider:null;writeTabDiagnostic();}
+  function getTabDiagnostics(){
+    const result={available:true,partial:false,stale:0,tabs:[]};
+    try{
+      const stamp=now(),loaded=getLoadedReleaseSource(),count=localStorage.length;
+      if(count>4096)result.partial=true;
+      for(let i=0;i<Math.min(count,4096);i++){
+        const key=localStorage.key(i);if(!key?.startsWith(TAB_DIAGNOSTIC_PREFIX))continue;
+        try{
+          const raw=localStorage.getItem(key);if(!raw||raw.length>4096){result.partial=true;continue;}
+          const r=JSON.parse(raw);
+          if(!r||typeof r.id!=="string"||r.id.length>160||key!==TAB_DIAGNOSTIC_PREFIX+r.id||!["operator","viewer","soundboard","landing"].includes(r.role)||!Number.isFinite(r.at)){result.partial=true;continue;}
+          const age=stamp-r.at;if(age>TAB_DIAGNOSTIC_TTL||age< -2000){result.stale++;continue;}
+          if(result.tabs.length>=TAB_DIAGNOSTIC_LIMIT){result.partial=true;continue;}
+          const other=/^[a-f0-9]{40}$/.test(r.loadedSource||"")?r.loadedSource:"";
+          let versionState="unknown";
+          if(typeof r.runtimeProtocol==="string"&&r.runtimeProtocol!==runtimeProtocol)versionState="different";
+          else if(loaded&&other)versionState=loaded===other?"same":"different";
+          else if(siteVersionBaseline&&typeof r.observedVersion==="string"&&r.observedVersion&&r.observedVersion!==siteVersionBaseline)versionState="marker-diff";
+          result.tabs.push({...r,loadedSource:other,age:Math.max(0,age),versionState});
+        }catch(_){result.partial=true;}
+      }
+    }catch(_){result.available=false;result.partial=true;}
+    result.tabs.sort((a,b)=>a.role.localeCompare(b.role)||a.id.localeCompare(b.id));return result;
+  }
+  function initTabDiagnostics(){
+    writeTabDiagnostic();
+    setInterval(()=>{writeTabDiagnostic();updateRefreshSafety();},1000);
+    window.addEventListener("pagehide",()=>{diagnosticSuspended=true;try{localStorage.removeItem(TAB_DIAGNOSTIC_PREFIX+tabId);}catch(_){}});
+    window.addEventListener("pageshow",()=>{diagnosticSuspended=false;writeTabDiagnostic();updateRefreshSafety();});
+    window.addEventListener("omjn:site-version",()=>{writeTabDiagnostic();updateRefreshSafety();});
+  }
+
   function readDismissedSiteUpdateVersion(){
     try{
       return String(localStorage.getItem(SITE_UPDATE_DISMISS_KEY) || "").trim();
@@ -157,11 +232,13 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     const dismissedVersion = readDismissedSiteUpdateVersion();
     const currentVersion = siteVersionBaseline || "";
     const latestVersion = siteVersionLatest || siteVersionBaseline || "";
-    const updateAvailable = !!(currentVersion && latestVersion && latestVersion !== currentVersion);
+    const updateAvailable = loadedSourceMismatch() || !!(currentVersion && latestVersion && latestVersion !== currentVersion);
     const promptVisible = !!(siteUpdatePrompt && siteUpdatePrompt.isConnected && !siteUpdatePrompt.hidden && siteUpdatePrompt.classList.contains("isVisible"));
     return {
       currentVersion,
       latestVersion,
+      loadedSource:getLoadedReleaseSource(),
+      loadedSourceMismatch:loadedSourceMismatch(),
       dismissedVersion,
       updateAvailable,
       promptVisible,
@@ -208,6 +285,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
       '<div class="omjnRefreshPromptBody">',
       '  <div class="omjnRefreshPromptTitle" data-role="title">Refresh available</div>',
       '  <div class="omjnRefreshPromptText" data-role="text">A newer version of this page is ready.</div>',
+      '  <div class="small" data-role="safety"></div>',
       '  <div class="omjnRefreshPromptActions">',
       '    <button class="btn primary tiny" type="button" data-action="refresh">Refresh</button>',
       '    <button class="btn tiny" type="button" data-action="dismiss">Dismiss</button>',
@@ -217,6 +295,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     prompt.addEventListener("click", (e) => {
       const action = e.target?.closest?.("[data-action]")?.getAttribute("data-action");
       if(action === "refresh"){
+        if(!getRefreshSafety().safe){updateRefreshSafety();return;}
         location.reload();
         return;
       }
@@ -281,6 +360,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     prompt.dataset.dismissVersion = dismissVersion;
     prompt.hidden = false;
     prompt.classList.add("isVisible");
+    updateRefreshSafety();
     dispatchSiteVersionEvent(mode === "update");
   }
 
@@ -297,12 +377,12 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
       if(!siteVersionBaseline){
         siteVersionBaseline = version;
         syncSiteVersionAttributes();
-        dispatchSiteVersionEvent(false);
-        hideSiteUpdatePrompt();
+        if(loadedSourceMismatch())showSiteUpdatePrompt(version,{mode:"update"});
+        else {dispatchSiteVersionEvent(false);hideSiteUpdatePrompt();}
         return getSiteUpdateStatus();
       }
       syncSiteVersionAttributes();
-      if(version !== siteVersionBaseline){
+      if(version !== siteVersionBaseline || loadedSourceMismatch()){
         dispatchSiteVersionEvent(true);
         showSiteUpdatePrompt(version, { mode: "update" });
       }else{
@@ -2377,6 +2457,7 @@ async function loadBitmapFromFile(f){
   }
 
   initSiteUpdatePrompt();
+  initTabDiagnostics();
 
 
   return {
@@ -2404,6 +2485,7 @@ async function loadBitmapFromFile(f){
     showArchiveCodec, freezeArchiveShow, prepareSafeArchiveRestore, stageArchiveAssets, restoreShowArchive, getStorageCapacity,
     formatMMSS, sanitizeText, applyThemeToDocument,
     getSiteVersion, getLatestSiteVersion,
-    getSiteUpdateStatus, checkForSiteUpdateNow, resetSiteUpdateDismissal, promptOpenTabsToRefresh
+    getSiteUpdateStatus, checkForSiteUpdateNow, resetSiteUpdateDismissal, promptOpenTabsToRefresh,
+    getLoadedReleaseSource, getTabDiagnostics, setTabDiagnosticProvider, getRefreshSafety, setRefreshGuard
   };
 })();

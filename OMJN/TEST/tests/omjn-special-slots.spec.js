@@ -345,3 +345,35 @@ test.describe("OMJN Phase 3F Viewer media generation fencing",()=>{
     expect(errors).toEqual([]);
   });
 });
+
+test.describe("OMJN Phase 3F sponsor rendering generation",()=>{
+  test("late sponsor upload cannot replace newer sponsor or reappear after disable",async({page,context})=>{
+    await page.goto("operator.html");
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    await page.evaluate(async()=>{
+      const c=document.createElement("canvas");c.width=c.height=4;const x=c.getContext("2d");
+      for(const [id,color] of [["qa-sponsor-old","#ff0000"],["qa-sponsor-new","#0000ff"]]){
+        x.fillStyle=color;x.fillRect(0,0,4,4);await OMJN.putAsset(id,await new Promise(r=>c.toBlob(r,"image/png")));
+      }
+    });
+    const viewer=await context.newPage();await viewer.goto("viewer.html");
+    await viewer.evaluate(()=>{
+      const get=OMJN.getAsset;window.__sponsorReleases=[];
+      OMJN.getAsset=async id=>{const blob=await get(id);if(id==="qa-sponsor-old")return new Promise(resolve=>window.__sponsorReleases.push(()=>resolve(blob)));return blob;};
+    });
+    const configure=(id,enabled)=>page.evaluate(({id,enabled})=>{
+      const s=OMJN.loadState();Object.assign(s.viewerPrefs.sponsorBug,{enabled,showLiveOnly:false,sourceType:"upload",uploadAssetId:id,url:""});
+      if(!OMJN.publish(s))throw Error("publish");
+    },{id,enabled});
+    await configure("qa-sponsor-old",true);await expect.poll(()=>viewer.evaluate(()=>window.__sponsorReleases.length)).toBe(1);
+    await configure("qa-sponsor-new",true);await expect(viewer.locator("#sponsorLayer")).toBeVisible();
+    await expect.poll(()=>viewer.locator("#sponsorImg").evaluate(img=>img.naturalWidth)).toBe(4);
+    const latest=await viewer.locator("#sponsorImg").getAttribute("src");
+    await viewer.evaluate(async()=>{window.__sponsorReleases[0]();await new Promise(r=>setTimeout(r,0));});
+    expect(await viewer.locator("#sponsorImg").getAttribute("src")).toBe(latest);
+    await configure("qa-sponsor-old",true);await expect.poll(()=>viewer.evaluate(()=>window.__sponsorReleases.length)).toBe(2);
+    await configure("qa-sponsor-old",false);await expect(viewer.locator("#sponsorLayer")).toBeHidden();
+    await viewer.evaluate(async()=>{window.__sponsorReleases[1]();await new Promise(r=>setTimeout(r,0));});
+    await expect(viewer.locator("#sponsorLayer")).toBeHidden();
+  });
+});

@@ -407,6 +407,8 @@ setBgColor: document.getElementById("setBgColor"),
     }else{
       parts.push("Waiting for first version check");
     }
+    if(info.loadedSource)parts.push("Loaded source: "+info.loadedSource.slice(0,12));
+    if(info.loadedSourceMismatch)parts.push("Loaded source differs from server release");
     if(dismissedLabel) parts.push(`Dismissed: ${dismissedLabel}`);
     if(info.promptVisible) parts.push("Prompt visible");
     const checkedAt = formatSiteUpdateCheckedTime(info.lastCheckedAt);
@@ -6234,12 +6236,31 @@ function renderKPIs(nowMs = Date.now()){
     }, 7000);
   }
 
+  function renderWindowDiagnostics(){
+    const el=document.getElementById("windowDiagnosticsStatus");if(!el)return;
+    const scan=OMJN.getTabDiagnostics(),viewers=scan.tabs.filter(t=>t.role==="viewer");
+    const lines=["Viewer windows reporting: "+viewers.length,"Other app windows reporting: "+scan.tabs.filter(t=>t.role!=="viewer").length];
+    const mismatch=scan.tabs.filter(t=>t.versionState==="different"||t.versionState==="marker-diff");
+    if(mismatch.length)lines.push("Warning: mixed loaded sources, runtime protocols or observed version markers ("+mismatch.length+" window(s)). Refresh only off air.");
+    if(scan.tabs.some(t=>t.versionState==="unknown"))lines.push("Some loaded versions are unknown (development or unmarked runtime).");
+    for(const r of viewers){
+      const d=r.detail||{},current=d.renderedLineage===(state.stateLineage||null)&&d.renderedRevision===(state.stateRevision||0);
+      lines.push("Viewer "+r.id.slice(-8)+" • "+(r.visible?"visible":"background")+" • "+r.age+" ms old • "+(d.transition?"transitioning":current?"revision current":"revision differs/unknown")+" • "+String(d.phase||"unknown")+" • Ad: "+String(d.ad||"unknown")+" • Sponsor: "+String(d.sponsor?.reason||(d.sponsor?.ok?"ready":d.sponsor?.error||"unknown")));
+    }
+    let hb=0;try{hb=Number(localStorage.getItem(VIEWER_HEARTBEAT_KEY)||0);}catch(_){}
+    if(!viewers.length&&hb&&Date.now()-hb>=0&&Date.now()-hb<2500)lines.push("Legacy Viewer heartbeat detected; identity/rendered revision unknown.");
+    if(scan.stale)lines.push("Expired or future-dated records: "+scan.stale);
+    if(!scan.available||scan.partial)lines.push("Window inventory unavailable or incomplete.");
+    lines.push("Reports are advisory; background throttling and old/unmarked tabs can hide participants. No automatic refresh.");
+    el.textContent=lines.join("\n");
+  }
+
   function renderStatusBanner(){
     if(!els.statusBanner) return;
 
     let hbTs = 0;
     try{ hbTs = Number(localStorage.getItem(VIEWER_HEARTBEAT_KEY) || 0); }catch(_){ hbTs = 0; }
-    const viewerOk = hbTs && ((Date.now() - hbTs) < 2500);
+    const viewerOk = hbTs && (Date.now()-hbTs>=0) && ((Date.now() - hbTs) < 2500);
 
     const phase = state.phase || "SPLASH";
     const phaseDot = (phase === "LIVE") ? "good" : (phase === "PAUSED") ? "warn" : "";
@@ -8952,8 +8973,11 @@ els.showTitle.addEventListener("input", () => {
   window.addEventListener("pageshow", event => { if(event.persisted) void acquireControl(); });
   loadHistory();
   bind();
+  OMJN.setRefreshGuard(()=>archiveBusy||historyRestorePending?"Wait for archive or history operation.":document.body.classList.contains("modalOpen")||document.querySelector(".queueItem.isEditing")?"Close settings or finish editing before refreshing.":"");
   render();
   renderOwnership();
+  renderWindowDiagnostics();
+  setInterval(()=>{renderStatusBanner();renderWindowDiagnostics();},1000);
 })().catch(error => {
   OMJN.releaseOperatorOwnership();
   console.error("Operator initialization failed:", error);

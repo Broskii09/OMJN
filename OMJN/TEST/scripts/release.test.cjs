@@ -202,3 +202,14 @@ test("native site assembly preserves production bytes and marker separately from
   fs.writeFileSync(path.join(site,"TEST/operator.js"),"changed");
   assert.throws(()=>verifySite(f.repo,prodRef,f.bundle,f.ref,hash,out),/path\/byte mismatch/);
 });
+
+test("release stamps exact loaded source identity before hashing and preserves it during promotion",t=>{
+  const f=fixture(t);
+  f.put("OMJN/TEST/shared.js",'const LOADED_RELEASE_SOURCE = "__OMJN_RELEASE_SOURCE__";\n');
+  git(f.repo,"add",".");git(f.repo,"commit","-m","Loaded source stamp");
+  const ref=git(f.repo,"rev-parse","HEAD"),out=path.join(f.temp,"stamped");
+  const built=build(f.repo,ref,out);
+  assert.equal(fs.readFileSync(path.join(out,"shared.js"),"utf8"),'const LOADED_RELEASE_SOURCE = "'+ref+'";\n');
+  const second=build(f.repo,ref,path.join(f.temp,"stamped-again"));assert.equal(second.manifestSha256,built.manifestSha256);
+  const prod=promote(out,path.join(f.temp,"stamped-prod"),ref,built.manifestSha256);assert.deepEqual(prod.runtime.get("shared.js"),built.runtime.get("shared.js"));
+});

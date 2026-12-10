@@ -1473,7 +1473,12 @@ function setStatus(msg, isErr=false){
     return entry.promise;
   }
 
+  let pendingSoundPlays=0;
   async function playSound(sound){
+    pendingSoundPlays++;
+    try{return await playSoundInternal(sound);}finally{pendingSoundPlays--;}
+  }
+  async function playSoundInternal(sound){
     if(!audioEnabled || ctx.state !== "running"){
       const ready = await ensureAudioReady();
       if(!ready){
@@ -2386,6 +2391,7 @@ initEmbeds();
 
   // Tick timer display
 
+  OMJN.setRefreshGuard(()=>playing.size||pendingSoundPlays?"Wait for Soundboard playback or pending audio.":"");
   setInterval(renderMeta, 250);
   renderMeta();
 
