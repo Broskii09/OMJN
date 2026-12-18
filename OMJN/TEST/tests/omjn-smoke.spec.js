@@ -1,4 +1,4 @@
-const { test, expect } = require("@playwright/test");
+const { test, expect, freshBrowserContext } = require("./omjn-browser-fixtures");
 const {
   addPerformerFromFirstOpenSlot,
   expectActionButtonsFit,
@@ -1635,7 +1635,7 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
   test("portable archive restores four media types to a fresh profile and freezes running timer",async({page,browser})=>{
     await createFixture(page,"live");const original=await media(page),archive=await exportFile(page);
     expect(await page.evaluate(()=>OMJN.loadState().timer.running)).toBe(true);
-    const fresh=await browser.newContext({timezoneId:"America/Chicago",acceptDownloads:true});
+    const fresh=await freshBrowserContext(browser,{timezoneId:"America/Chicago",acceptDownloads:true});
     try{
       const target=await fresh.newPage();await target.goto(new URL("operator.html",page.url()).href);await active(target);
       expect(await target.evaluate(()=>OMJN.listAssetKeys())).toEqual([]);
@@ -1660,7 +1660,7 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
   });
   test("active uploaded advertisement is restored queued and never starts automatically",async({page,browser})=>{
     await createFixture(page,"ad");const bytes=await exportFile(page);
-    const fresh=await browser.newContext({timezoneId:"America/Chicago",acceptDownloads:true});
+    const fresh=await freshBrowserContext(browser,{timezoneId:"America/Chicago",acceptDownloads:true});
     try{
       const target=await fresh.newPage();await target.goto(new URL("operator.html",page.url()).href);await active(target);
       await restoreFile(target,bytes);await expect(target.locator("#showArchiveStatus")).toContainText("Archive restored — 4");
@@ -1863,7 +1863,7 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
       const s=OMJN.loadState();s.showTitle="Playable Video Archive";s.queue=s.queue.filter(x=>x.id==="qa-ad-video");s.queue[0].ad.audioOn=false;return s;
     },video64);
     await legacy(page,source);const archive=await exportFile(page);
-    const fresh=await browser.newContext({timezoneId:"America/Chicago",acceptDownloads:true});
+    const fresh=await freshBrowserContext(browser,{timezoneId:"America/Chicago",acceptDownloads:true});
     try{
       const target=await fresh.newPage();await target.goto(new URL("operator.html",page.url()).href);await active(target);
       await restoreFile(target,archive);await expect(target.locator("#showArchiveStatus")).toContainText("Archive restored");
