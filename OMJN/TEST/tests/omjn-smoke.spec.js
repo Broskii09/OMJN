@@ -2373,7 +2373,10 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     });
     await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("Other");
     await expect(page.locator(".sbHotkey")).toHaveCount(0);
-    await settings(page);await expect(page.locator("#sbStatus")).toContainText("Partial Drive listing");
+    // Startup catalog status is transient; enabling audio legitimately replaces it.
+    await expect(page.locator("#sbStatus")).toContainText("Partial Drive listing");
+    await settings(page);
+    await check(page,"Catalog: partial Drive");
     await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys: 2");
     const saved=await page.evaluate(()=>["hotkeysSnapshot.v1","favs.v1","catalog.v1.drive:qa-test-folder"].map(k=>localStorage.getItem(OMJN.scopedKey("soundboard."+k))));
     expect(JSON.parse(saved[0])).toEqual({"2":"qa-frozen"});expect(JSON.parse(saved[1])).toEqual(["qa-frozen"]);expect(saved[2]).toBeNull();
