@@ -204,6 +204,11 @@ test.describe("OMJN TEST media and house band", () => {
       const height = width <= 430 ? 844 : 900;
       await viewer.setViewportSize({ width, height });
       await expect(viewer.locator("#splashHBCard")).toBeVisible();
+      // setViewportSize can resolve before the browser delivers the resize event.
+      // Wait for the responsive roster itself, not a fixed sleep or relaxed assertion.
+      if(width>=1024||width<=430){
+        await expect(viewer.locator("#hbLineup .hbRosterPage.isCurrent .hbRosterCard")).toHaveCount(width<=430?1:2);
+      }
       const metrics = await viewer.locator("#splashHBCard").evaluate((card) => {
         const line = card.querySelector("#hbLineup");
         const currentPageCards = line.querySelectorAll(".hbRosterPage.isCurrent .hbRosterCard").length;
