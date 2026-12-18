@@ -153,18 +153,23 @@ test.describe("OMJN Phase 3F window diagnostics and safe refresh",()=>{
 
 
 test("window focus reconciles a missed canonical revision and refreshes diagnostics",async({page,context})=>{
-  await page.goto("operator.html");const viewer=await context.newPage();
-  await viewer.addInitScript(()=>{window.BroadcastChannel=class {postMessage(){} close(){} };});
+  await page.goto("operator.html");
+  await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+  const viewer=await context.newPage();
   await viewer.goto("viewer.html");
-  const oldRevision=await viewer.evaluate(()=>OMJN.getSyncStatus().revision);
-  await viewer.evaluate(()=>{
-    // Simulate a suspended listener: no mutation of the canonical snapshot.
-    const stop=e=>e.stopImmediatePropagation();
-    window.addEventListener("storage",stop,true);
-    window.__resumeStorage=()=>window.removeEventListener("storage",stop,true);
+  const oldRevision=await viewer.evaluate(()=>{
+    // Model a suspended document's canonical read, regardless of which
+    // notification or incidental focus event arrives during the suspension.
+    const key=OMJN.scopedKey("showState.v1"),get=Storage.prototype.getItem;
+    const held=get.call(localStorage,key);
+    Storage.prototype.getItem=function(k){return this===localStorage&&k===key?held:get.call(this,k);};
+    window.__resumeCanonical=()=>{Storage.prototype.getItem=get;};
+    return OMJN.getSyncStatus().revision;
   });
   const revision=await page.evaluate(()=>{const s=OMJN.loadState();s.showTitle="Resume reconciliation";if(!OMJN.publish(s))throw Error("publish");return s.stateRevision;});
+  expect(revision).toBeGreaterThan(oldRevision);
   expect(await viewer.evaluate(()=>OMJN.getSyncStatus().revision)).toBe(oldRevision);
-  await viewer.evaluate(()=>{window.__resumeStorage();window.dispatchEvent(new Event("focus"));});
+  await viewer.evaluate(()=>{window.__resumeCanonical();window.dispatchEvent(new Event("focus"));});
+  await expect.poll(()=>viewer.evaluate(()=>OMJN.getSyncStatus().revision)).toBe(revision);
   await expect.poll(()=>page.evaluate(()=>OMJN.getTabDiagnostics().tabs.find(t=>t.role==="viewer")?.detail?.renderedRevision)).toBe(revision);
 });
