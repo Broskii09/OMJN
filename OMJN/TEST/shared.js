@@ -1970,9 +1970,13 @@ function houseBandActiveMembersByCategory(state){
         assert(Number.isSafeInteger(item.bytes)&&item.bytes>0&&item.bytes<=LIMITS.asset&&(total+=item.bytes)<=LIMITS.media,"Invalid asset size.");
         assert(typeof item.sha256==="string"&&/^[a-f0-9]{64}$/.test(item.sha256),"Invalid asset digest.");
         assert(offset+item.bytes<=file.size,"Archive payload is truncated.");
-        const blob=file.slice(offset,offset+item.bytes,item.mime);offset+=item.bytes;
-        assert(hex(await digest(blob))===item.sha256,"Asset SHA-256 mismatch: "+item.id);check();
-        entries.set(item.id,blob);
+        // Materialize the validated range before staging. File-backed slices
+        // can lose their range when persisted by native WebKit IndexedDB.
+        // Hash the exact detached bytes, preserving the v1 raw Blob format.
+        const bytes=await file.slice(offset,offset+item.bytes).arrayBuffer();offset+=item.bytes;check();
+        assert(bytes.byteLength===item.bytes,"Archive payload is truncated.");
+        assert(hex(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)))===item.sha256,"Asset SHA-256 mismatch: "+item.id);check();
+        entries.set(item.id,new Blob([bytes],{type:item.mime}));
       }
       assert(offset===file.size&&entries.size===refs.size,"Archive has missing or trailing payloads.");
       check();return {state,entries,createdAt:manifest.createdAt};
