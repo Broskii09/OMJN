@@ -1825,8 +1825,12 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
   test("storage capacity diagnostics distinguish scoped payloads from shared origin estimates",async({page})=>{
     await createFixture(page);
     const fixture=await page.evaluate(async()=>{
-      Object.defineProperty(navigator.storage,"estimate",{configurable:true,value:async()=>({usage:90*1048576,quota:100*1048576})});
-      Object.defineProperty(navigator.storage,"persisted",{configurable:true,value:async()=>false});
+      // Inject only the capacity API; some native WebKit builds omit it.
+      // Real IndexedDB and localStorage remain untouched.
+      Object.defineProperty(navigator,"storage",{configurable:true,value:{
+        estimate:async()=>({usage:90*1048576,quota:100*1048576}),
+        persisted:async()=>false
+      }});
       localStorage.setItem("omjn.prod.capacitySentinel","untouched");
       const data=await OMJN.getStorageCapacity();
       return {data,keys:await OMJN.listAssetKeys()};
@@ -1843,14 +1847,24 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
   test("capacity estimate denial is reported as unknown without blocking local diagnostics",async({page})=>{
     await createFixture(page);const before=await persisted(page);
     await page.evaluate(()=>{
-      Object.defineProperty(navigator.storage,"estimate",{configurable:true,value:async()=>{throw Error("estimate unavailable");}});
-      Object.defineProperty(navigator.storage,"persisted",{configurable:true,value:async()=>{throw Error("permission unavailable");}});
+      Object.defineProperty(navigator,"storage",{configurable:true,value:{
+        estimate:async()=>{throw Error("estimate unavailable");},
+        persisted:async()=>{throw Error("permission unavailable");}
+      }});
     });
     await advanced(page);await page.locator("#btnScanStorageCapacity").click();
     const status=page.locator("#storageCapacityStatus");
     await expect(status).toContainText("Browser origin estimate unavailable");
     await expect(status).toContainText("Persistent storage: unknown");
     await expect(status).toContainText("OMJN local media: 4 records");
+    expect(await persisted(page)).toEqual(before);
+    // Also cover browsers where the StorageManager is entirely absent.
+    const absent=await page.evaluate(async()=>{
+      Object.defineProperty(navigator,"storage",{configurable:true,value:undefined});
+      return OMJN.getStorageCapacity();
+    });
+    expect(absent.origin).toBeNull();expect(absent.persistent).toBeNull();
+    expect(absent.media.count).toBe(4);expect(absent.local.primary).toBe(before[0].length);
     expect(await persisted(page)).toEqual(before);
   });
   test("real VP8 video survives fresh-profile archive restore and plays to completion in Viewer",async({page,browser})=>{
