@@ -432,6 +432,9 @@ function initUiPrefs(){
 
   // soundId -> Set<{src:AudioBufferSourceNode, gain:GainNode}> (for stop / live volume updates)
   const playing = new Map();
+  // Count nodes until their actual ended/disconnect callback, even after an instant Stop All.
+  const activeAudioNodes=new Set();
+  const MAX_ACTIVE_AUDIO_NODES=32,MAX_ACTIVE_AUDIO_BYTES=256*1024*1024,MAX_PENDING_PLAYS=64;
 
   function isSoundPlaying(soundId){
     const set = playing.get(soundId);
@@ -690,6 +693,9 @@ function setStatus(msg, isErr=false){
   let playbackGeneration=0;
   function stopAll(fadeMs = stopFadeMs){
     playbackGeneration++;
+    for(const [id,entry] of soundCache){
+      if(entry.loading&&!entry.preloadOwner)cancelDecodeEntry(id,entry);
+    }
     const f = Math.max(0, Number(fadeMs || 0));
     if(f <= 0){
       const activeIds = [...playing.keys()];
@@ -1136,7 +1142,7 @@ function setStatus(msg, isErr=false){
         soundById.set(s.id, s);
       }
     }
-    for(const [id,entry] of soundCache){const sound=soundById.get(id);if(!sound||entry.identity!==soundIdentity(sound))soundCache.delete(id);}
+    for(const [id,entry] of soundCache){const sound=soundById.get(id);if(!sound||entry.identity!==soundIdentity(sound))cancelDecodeEntry(id,entry);}
     if(!partial)pruneFavRecents();
     computeHotkeys();
   }
@@ -1440,16 +1446,37 @@ function setStatus(msg, isErr=false){
   const MAX_DECODE_JOBS=4,MAX_DECODE_QUEUE=64;
   let activeDecodeJobs=0;
   const decodeQueue=[];
-  async function withDecodeSlot(work){
+  const abortError=()=>new DOMException("Audio load canceled.","AbortError");
+  function cancelDecodeEntry(id,entry){
+    entry.controller?.abort();
+    if(soundCache.get(id)===entry){soundCache.delete(id);updateLoadLabel(id);}
+  }
+  async function withDecodeSlot(work,signal){
+    if(signal.aborted)throw abortError();
     if(activeDecodeJobs>=MAX_DECODE_JOBS){
       if(decodeQueue.length>=MAX_DECODE_QUEUE)throw Error("Audio loading queue full; try again.");
-      await new Promise(resolve=>decodeQueue.push(resolve));
+      await new Promise((resolve,reject)=>{
+        const grant=()=>{signal.removeEventListener("abort",cancel);resolve();};
+        const cancel=()=>{const i=decodeQueue.indexOf(grant);if(i>=0){decodeQueue.splice(i,1);reject(abortError());}};
+        decodeQueue.push(grant);signal.addEventListener("abort",cancel,{once:true});
+      });
     }else activeDecodeJobs++;
-    try{return await work();}
+    try{if(signal.aborted)throw abortError();return await work();}
     finally{
       const next=decodeQueue.shift();
       if(next)next();else activeDecodeJobs--;
     }
+  }
+  async function downloadAudio(sound,signal){
+    const controller=new AbortController(),abort=()=>controller.abort();
+    if(signal.aborted)throw abortError();
+    signal.addEventListener("abort",abort,{once:true});
+    const timeout=setTimeout(abort,30000);
+    try{
+      const response=await fetch(sound.downloadUrl,{signal:controller.signal});
+      if(!response.ok)throw Error("Download failed ("+response.status+").");
+      return await boundedAudioBlob(response);
+    }finally{clearTimeout(timeout);signal.removeEventListener("abort",abort);}
   }
   async function boundedAudioBlob(response){
     if(Number(response.headers.get("content-length")||0)>AUDIO_CACHE_LIMIT)throw Error("Audio file exceeds cache size limit.");
@@ -1473,16 +1500,19 @@ function setStatus(msg, isErr=false){
     }catch(error){try{await reader.cancel();}catch(_){}throw error;}
     finally{reader.releaseLock();}
   }
-  async function ensureDecoded(sound){
+  async function ensureDecoded(sound,{preload=false}={}){
     const identity=soundIdentity(sound);
     let entry=soundCache.get(sound.id);
     if(entry?.identity===identity&&entry.buffer&&!entry.legacy){soundCache.delete(sound.id);soundCache.set(sound.id,entry);return entry.buffer;}
-    if(entry?.identity===identity&&entry.loading&&entry.promise)return entry.promise;
-    entry={meta:sound,identity,buffer:null,loading:true,promise:null};
+    if(entry?.identity===identity&&entry.loading&&entry.promise){if(preload)entry.preloadOwner=true;return entry.promise;}
+    if(entry?.loading)cancelDecodeEntry(sound.id,entry);
+    entry={meta:sound,identity,buffer:null,loading:true,promise:null,preloadOwner:preload,controller:new AbortController()};
     soundCache.set(sound.id,entry);updateLoadLabel(sound.id);
     entry.promise=(async()=>{
       try{return await withDecodeSlot(async()=>{
-        if(soundCache.get(sound.id)!==entry)throw Error("Audio load superseded.");
+        const signal=entry.controller.signal;
+        const check=()=>{if(signal.aborted||soundCache.get(sound.id)!==entry)throw abortError();};
+        check();
         let key=null,blob=null,buf=null,verifiedRecord=false;
         try{key=await audioCacheKey(sound);}catch(_){}
         if(key){
@@ -1491,14 +1521,15 @@ function setStatus(msg, isErr=false){
             if(rec){verifiedRecord=true;buf=await ctx.decodeAudioData(await verifiedAudioBytes(rec,sound));}
           }catch(_){/* Retain original bytes until validated replacement exists. */}
         }
+        check();
         if(!buf){
           try{
             if(!sound.downloadUrl)throw Error("No verified cached audio; reconnect and refresh the catalog.");
-            const response=await fetch(sound.downloadUrl);
-            if(!response.ok)throw Error("Download failed ("+response.status+").");
-            blob=await boundedAudioBlob(response);
+            blob=await downloadAudio(sound,signal);
+            check();
             buf=await ctx.decodeAudioData(await blob.arrayBuffer());
           }catch(error){
+            check();
             blob=null;
             // Legacy bytes are compatibility fallback only, never a verified record.
             // Do not bypass a failed integrity check on an existing scoped record.
@@ -1509,12 +1540,13 @@ function setStatus(msg, isErr=false){
             entry.legacy=true;
           }
         }
+        check();
         if(blob&&key){
-          try{await idbPut({id:key,identity,modifiedTime:sound.modifiedTime,blob,sha256:await audioHash(await blob.arrayBuffer())});}
-          catch(error){noteCacheWriteFailure(error);console.warn("Audio decoded but could not be cached:",error);}
+          try{const sha256=await audioHash(await blob.arrayBuffer());check();await idbPut({id:key,identity,modifiedTime:sound.modifiedTime,blob,sha256});}
+          catch(error){if(signal.aborted)throw error;noteCacheWriteFailure(error);console.warn("Audio decoded but could not be cached:",error);}
         }
-        entry.buffer=buf;return buf;
-      });}catch(error){
+        check();entry.buffer=buf;return buf;
+      },entry.controller.signal);}catch(error){
         if(soundCache.get(sound.id)===entry)soundCache.delete(sound.id);
         throw error;
       }finally{entry.loading=false;entry.promise=null;trimDecodedCache();updateLoadLabel(sound.id);}
@@ -1524,6 +1556,7 @@ function setStatus(msg, isErr=false){
 
   let pendingSoundPlays=0;
   async function playSound(sound){
+    if(pendingSoundPlays>=MAX_PENDING_PLAYS){setStatus("Too many pending audio requests; try again.",true);return;}
     pendingSoundPlays++;
     try{return await playSoundInternal(sound,playbackGeneration);}finally{pendingSoundPlays--;}
   }
@@ -1559,6 +1592,9 @@ function setStatus(msg, isErr=false){
       if(soundIdentity(soundById.get(sound.id)||{})!==soundIdentity(sound))throw Error("Sound changed during loading; choose the current pad again.");
       // Multiple pending requests can resolve together; non-layered pads must not stack.
       if(isSoundPlaying(sound.id)&&!isRepeatClickLayeringEnabled(sound.id))return;
+      const bytes=decodedBytes(buffer);
+      let activeBytes=0;for(const node of activeAudioNodes)activeBytes+=node.bytes;
+      if(activeAudioNodes.size>=MAX_ACTIVE_AUDIO_NODES||activeBytes+bytes>MAX_ACTIVE_AUDIO_BYTES)throw Error("Active audio resource limit reached; stop a sound and try again.");
       const src = ctx.createBufferSource();
       src.buffer = buffer;
 
@@ -1570,12 +1606,12 @@ function setStatus(msg, isErr=false){
 
       let set = playing.get(sound.id);
       if(!set){ set = new Set(); playing.set(sound.id, set); }
-      const inst = { src, gain };
-      set.add(inst);
+      const inst = { src, gain,bytes };
+      set.add(inst);activeAudioNodes.add(inst);
       syncPadPlaybackState(sound.id);
 
       src.onended = () => {
-        src.onended=null;
+        src.onended=null;activeAudioNodes.delete(inst);
         try{src.disconnect();}catch(_){}
         try{gain.disconnect();}catch(_){}
         const set = playing.get(sound.id);
@@ -1818,7 +1854,7 @@ function setStatus(msg, isErr=false){
       if(generation!==catalogGeneration)throw Error("Catalog changed; run inventory again.");
       let decoded=0,decodedCount=0;for(const entry of soundCache.values()){if(entry.buffer){decoded+=decodedBytes(entry.buffer);decodedCount++;}}
       const mib=n=>(n/1048576).toFixed(2)+" MiB";
-      const active=[...playing.values()].reduce((n,set)=>n+set.size,0);
+      const active=activeAudioNodes.size;
       output.textContent="Scoped records: "+summary.scoped+" • Current catalog keys: "+summary.current+" • Retained noncurrent keys: "+summary.retained+
         " • Stored payload: "+mib(summary.bytes)+" • Unknown payloads: "+summary.unknown+" • Other/legacy records (not attributed): "+summary.other+
         " • Decoded cache: "+decodedCount+" buffers / "+mib(decoded)+" • Memory evictions: "+decodeEvictions+" • Active audio nodes: "+active+
@@ -2088,7 +2124,7 @@ els.refresh.addEventListener("click", refreshFromDrive);
     for(const s of sounds){
       if(generation!==catalogGeneration||run!==preloadGeneration)return;
       try{
-        await ensureDecoded(s);
+        await ensureDecoded(s,{preload:true});
         ok++;
       }catch(_){}
     }
