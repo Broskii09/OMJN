@@ -582,6 +582,27 @@ test.describe("OMJN Phase 3B first ownership and transaction increment",()=>{
     expect(await viewer.evaluate(()=>OMJN.loadState().phase)).toBe("PAUSED");
   });
 
+  test("bounded explicit native lock handoff never steals control",async({page,context})=>{
+    await page.goto("operator.html");await active(page);
+    await addPerformerFromFirstOpenSlot(page,"Bounded Handoff");
+    const before=await saved(page);
+    const standby=await context.newPage();await standby.goto("operator.html");
+    await expect(standby.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    await standby.locator("#btnAcquireOperator").click();
+    await expect(standby.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    await active(page);
+    expect(await saved(page)).toEqual(before);
+    // Deliberate second request remains pending until the native owner
+    // closes. No editing is enabled during the bounded retry.
+    await standby.locator("#btnAcquireOperator").click();
+    await expect(standby.locator("body")).toHaveAttribute("data-operator-ownership","pending");
+    expect(await standby.locator("body > .container").evaluate(el=>el.inert)).toBe(true);
+    await page.close();
+    await active(standby);
+    expect(await saved(standby)).toEqual(before);
+    expect(await standby.locator("body > .container").evaluate(el=>el.inert)).toBe(false);
+  });
+
   test("failed ordinary save retains committed phase and history; retry commits once",async ({page,context})=>{
     await page.goto("operator.html");
     await active(page);
@@ -1868,6 +1889,9 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
     expect(await persisted(page)).toEqual(before);
   });
   test("real VP8 video survives fresh-profile archive restore and plays to completion in Viewer",async({page,browser})=>{
+    // Keep the ten-second playback deadline. The overall WebKit budget
+    // also includes native persistent-profile launch and teardown.
+    if(browser.browserType().name()==="webkit")test.setTimeout(60000);
     await createFixture(page);
     // Original synthetic red 32x32 10 fps two-second WebM, encoded with
     // FFmpeg libvpx; small deterministic fixture, no external media/network.
@@ -1894,7 +1918,15 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
       const played=await viewer.evaluate(()=>window.__played);
       expect(played.error).toBeNull();expect(played.width).toBe(32);expect(played.max).toBeGreaterThan(1);
       await expect(target.locator("#statusBanner")).toContainText("Phase: SPLASH");
-    }finally{await fresh.close();}
+    }finally{
+      // Both failing traces passed the media assertions before hanging
+      // on native multi-page context close. Close live documents first.
+      try{
+        if(browser.browserType().name()==="webkit"){
+          for(const p of fresh.pages().slice().reverse())await p.close();
+        }
+      }finally{await fresh.close();}
+    }
   });
 
   test("archive codec rejects oversized input and unsafe live state before stage",async({page})=>{

@@ -37,6 +37,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
   let releaseOwnerLock = null;
   let pendingOwnerResolve = null;
   let pendingOwnerRequest = null;
+  let pendingOwnerRetryTimer = null;
   const ownerMediaTransactions = new Set();
   const OWNER_TOKEN_KEY = scopedKey("operator.owner.token.v1");
   let ownerToken = null;
@@ -46,7 +47,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
   function getOperatorSession(){ return hasOperatorOwnership() ? operatorAttempt : null; }
   function isOperatorSession(session){ return session !== null && session === getOperatorSession(); }
 
-  function requestOperatorOwnership(){
+  function requestOperatorOwnership({waitForRelease=false}={}){
     if(hasOperatorOwnership()) return Promise.resolve(true);
     if(operatorOwnership === "pending") return pendingOwnerRequest;
     if(!globalThis.navigator?.locks?.request){
@@ -57,35 +58,60 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     operatorOwnership = "pending";
     pendingOwnerRequest = new Promise(resolve => {
       pendingOwnerResolve = resolve;
+      // Closing a page can precede native lock release. Retry only after
+      // deliberate Take control, using nonqueued requests and no stealing.
+      const retryUntil=performance.now()+(waitForRelease?2000:0);
       const settle = (status, value) => {
         if(attempt !== operatorAttempt) return;
+        if(pendingOwnerRetryTimer!==null)clearTimeout(pendingOwnerRetryTimer);
+        pendingOwnerRetryTimer=null;
         operatorOwnership = status;
         pendingOwnerResolve = null;
         resolve(value);
       };
-      try{
-        navigator.locks.request(scopedKey("operator.owner.v1"), { mode:"exclusive", ifAvailable:true }, async lock => {
-          if(attempt !== operatorAttempt) return;
-          if(!lock){ settle("standby", false); return; }
-          const held = new Promise(unlock => { releaseOwnerLock = unlock; });
-          settle("active", true);
-          await held;
-        }).catch(error => {
-          if(attempt !== operatorAttempt) return;
-          releaseOwnerLock = null;
-          console.error("Operator lock failed:", error);
+      const tryAcquire=()=>{
+        if(attempt!==operatorAttempt||operatorOwnership!=="pending")return;
+        pendingOwnerRetryTimer=null;
+        try{
+          navigator.locks.request(scopedKey("operator.owner.v1"), { mode:"exclusive", ifAvailable:true }, async lock => {
+            if(attempt !== operatorAttempt) return;
+            if(waitForRelease&&performance.now()>=retryUntil){
+              settle("standby",false);
+              return;
+            }
+            if(!lock){
+              if(waitForRelease){
+                pendingOwnerRetryTimer=setTimeout(()=>{
+                  if(attempt!==operatorAttempt)return;
+                  if(performance.now()>=retryUntil){settle("standby",false);return;}
+                  tryAcquire();
+                },100);
+              }else settle("standby",false);
+              return;
+            }
+            const held = new Promise(unlock => { releaseOwnerLock = unlock; });
+            settle("active", true);
+            await held;
+          }).catch(error => {
+            if(attempt !== operatorAttempt) return;
+            releaseOwnerLock = null;
+            console.error("Operator lock failed:", error);
+            settle("error", false);
+          });
+        }catch(error){
+          console.error("Operator lock request failed:", error);
           settle("error", false);
-        });
-      }catch(error){
-        console.error("Operator lock request failed:", error);
-        settle("error", false);
-      }
+        }
+      };
+      tryAcquire();
     });
     return pendingOwnerRequest;
   }
 
   function releaseOperatorOwnership(){
     ++operatorAttempt;
+    if(pendingOwnerRetryTimer!==null)clearTimeout(pendingOwnerRetryTimer);
+    pendingOwnerRetryTimer=null;
     try{ if(ownerToken && localStorage.getItem(OWNER_TOKEN_KEY) === ownerToken) localStorage.removeItem(OWNER_TOKEN_KEY); }catch(_){}
     ownerToken = null;
     // Abort uncommitted media transactions before relinquishing authority.
