@@ -416,6 +416,20 @@ function initUiPrefs(){
 
   // fileId -> { meta, buffer, loading:boolean, promise?:Promise<AudioBuffer> }
   const soundCache = new Map();
+  // Limit retained decoded PCM, not persistent audio or currently playing nodes.
+  const DECODED_CACHE_BUDGET=256*1024*1024;
+  let cacheWriteFailures=0,lastCacheWriteError="",decodeEvictions=0,preloadGeneration=0;
+  function decodedBytes(buffer){return buffer?buffer.length*buffer.numberOfChannels*4:0;}
+  function trimDecodedCache(){
+    let total=0;for(const entry of soundCache.values())total+=decodedBytes(entry.buffer);
+    for(const [id,entry] of soundCache){
+      if(total<=DECODED_CACHE_BUDGET)break;
+      if(entry.loading||!entry.buffer)continue;
+      total-=decodedBytes(entry.buffer);soundCache.delete(id);decodeEvictions++;updateLoadLabel(id);
+    }
+  }
+  function noteCacheWriteFailure(error){cacheWriteFailures++;lastCacheWriteError=String(error?.name||"Error");}
+
   // soundId -> Set<{src:AudioBufferSourceNode, gain:GainNode}> (for stop / live volume updates)
   const playing = new Map();
 
@@ -1105,6 +1119,7 @@ function setStatus(msg, isErr=false){
         soundById.set(s.id, s);
       }
     }
+    for(const [id,entry] of soundCache){const sound=soundById.get(id);if(!sound||entry.identity!==soundIdentity(sound))soundCache.delete(id);}
     pruneFavRecents();
     computeHotkeys();
   }
@@ -1408,7 +1423,7 @@ function setStatus(msg, isErr=false){
   async function ensureDecoded(sound){
     const identity=soundIdentity(sound);
     let entry=soundCache.get(sound.id);
-    if(entry?.identity===identity&&entry.buffer)return entry.buffer;
+    if(entry?.identity===identity&&entry.buffer){soundCache.delete(sound.id);soundCache.set(sound.id,entry);return entry.buffer;}
     if(entry?.identity===identity&&entry.loading&&entry.promise)return entry.promise;
     entry={meta:sound,identity,buffer:null,loading:true,promise:null};
     soundCache.set(sound.id,entry);updateLoadLabel(sound.id);
@@ -1441,13 +1456,13 @@ function setStatus(msg, isErr=false){
         }
         if(blob&&key){
           try{await idbPut({id:key,identity,modifiedTime:sound.modifiedTime,blob,sha256:await audioHash(await blob.arrayBuffer())});}
-          catch(error){console.warn("Audio decoded but could not be cached:",error);}
+          catch(error){noteCacheWriteFailure(error);console.warn("Audio decoded but could not be cached:",error);}
         }
         entry.buffer=buf;return buf;
       }catch(error){
         if(soundCache.get(sound.id)===entry)soundCache.delete(sound.id);
         throw error;
-      }finally{entry.loading=false;entry.promise=null;updateLoadLabel(sound.id);}
+      }finally{entry.loading=false;entry.promise=null;trimDecodedCache();updateLoadLabel(sound.id);}
     })();
     return entry.promise;
   }
@@ -1501,6 +1516,9 @@ function setStatus(msg, isErr=false){
       syncPadPlaybackState(sound.id);
 
       src.onended = () => {
+        src.onended=null;
+        try{src.disconnect();}catch(_){}
+        try{gain.disconnect();}catch(_){}
         const set = playing.get(sound.id);
         if(set){
           set.delete(inst);
@@ -1511,7 +1529,7 @@ function setStatus(msg, isErr=false){
         syncPadPlaybackState(sound.id);
       };
 
-      src.start(0);
+      try{src.start(0);}catch(error){src.onended?.();throw error;}
 
       // Successful play => update Recents + Learning score
       recordRecent(sound.id);
@@ -1688,7 +1706,7 @@ function setStatus(msg, isErr=false){
       const clean=categories.map(c=>({id:c.id,label:c.label,sounds:c.sounds.map(s=>({id:s.id,name:s.name,mimeType:s.mimeType,modifiedTime:s.modifiedTime,sourceKey:s.sourceKey}))}));
       const count=clean.reduce((n,c)=>n+c.sounds.length,0),raw=JSON.stringify({version:1,at:Date.now(),source,categories:clean});
       if(count<=4096&&raw.length<=512*1024)localStorage.setItem(CATALOG_KEY+source,raw);
-    }catch(_){}
+    }catch(error){noteCacheWriteFailure(error);}
   }
   function restoreCatalog(source,apiKey=""){
     try{
@@ -1706,12 +1724,52 @@ function setStatus(msg, isErr=false){
           ids.add(s.id);return {...s,downloadUrl:isDrive&&apiKey?driveDownloadUrl(apiKey,s.id):""};
         })};
       });
-      if(!count)return false;
       categories=restored;catalogGeneration++;catalogMode="cached";
       indexSounds();activeCategoryId="__all";renderCategories();renderPads();
       setStatus("Loaded cached catalog ("+count+" sounds). Check offline readiness; not all audio may be cached.",false);return true;
     }catch(_){return false;}
   }
+  async function inventoryAudioCache(){
+    const button=document.getElementById("sbCacheInventory"),output=document.getElementById("sbCacheInventoryStatus");
+    if(!button||!output||button.disabled)return;
+    button.disabled=true;output.textContent="Inspecting cache metadata; no deletion or network access…";
+    const generation=catalogGeneration;
+    try{
+      const current=new Set();
+      for(const sound of [...soundById.values()].slice(0,4096))current.add(await audioCacheKey(sound));
+      const db=await openDB(),summary=await new Promise((resolve,reject)=>{
+        const out={scoped:0,current:0,retained:0,bytes:0,unknown:0,other:0,truncated:false};
+        let scanned=0;
+        try{
+          const tx=db.transaction(STORE,"readonly"),req=tx.objectStore(STORE).openCursor();
+          req.onsuccess=()=>{
+            const c=req.result;if(!c)return;
+            if(scanned++>=8192){out.truncated=true;return;}
+            if(String(c.key).startsWith(OMJN.scopedKey("soundboard.audio.v2."))){
+              out.scoped++;if(current.has(c.key))out.current++;else out.retained++;
+              if(c.value?.blob instanceof Blob)out.bytes+=c.value.blob.size;else out.unknown++;
+            }else out.other++;
+            c.continue();
+          };
+          tx.oncomplete=()=>{db.close();resolve(out);};
+          tx.onabort=()=>{db.close();reject(tx.error||Error("Cache inventory aborted."));};
+        }catch(error){db.close();reject(error);}
+      });
+      if(generation!==catalogGeneration)throw Error("Catalog changed; run inventory again.");
+      let decoded=0,decodedCount=0;for(const entry of soundCache.values()){if(entry.buffer){decoded+=decodedBytes(entry.buffer);decodedCount++;}}
+      const mib=n=>(n/1048576).toFixed(2)+" MiB";
+      const active=[...playing.values()].reduce((n,set)=>n+set.size,0);
+      output.textContent="Scoped records: "+summary.scoped+" • Current catalog keys: "+summary.current+" • Retained noncurrent keys: "+summary.retained+
+        " • Stored payload: "+mib(summary.bytes)+" • Unknown payloads: "+summary.unknown+" • Other/legacy records (not attributed): "+summary.other+
+        " • Decoded cache: "+decodedCount+" buffers / "+mib(decoded)+" • Memory evictions: "+decodeEvictions+" • Active audio nodes: "+active+
+        " • Cache write failures this session: "+cacheWriteFailures+(lastCacheWriteError?" ("+lastCacheWriteError+")":"")+
+        (summary.truncated||soundById.size>4096?" • Partial inventory (scan limit reached).":"")+
+        ". Metadata only; use Check Offline Audio to verify bytes. No cache records changed or deleted.";
+    }catch(error){output.textContent="Cache inventory unavailable: "+String(error?.message||error);}
+    finally{button.disabled=false;}
+  }
+  document.getElementById("sbCacheInventory")?.addEventListener("click",()=>void inventoryAudioCache());
+
   async function checkOfflineAudio(){
     const button=document.getElementById("sbCheckOffline"),output=document.getElementById("sbOfflineStatus");
     if(!button||!output||offlineScanBusy)return;
@@ -1952,16 +2010,18 @@ els.refresh.addEventListener("click", refreshFromDrive);
   async function preloadAllVisible(){
     const sounds = categories.flatMap(c => c.sounds);
     if(!sounds.length) return;
-
+    const generation=catalogGeneration,run=++preloadGeneration;
     setStatus(`Preloading ${sounds.length}…`, false);
     let ok = 0;
     for(const s of sounds){
+      if(generation!==catalogGeneration||run!==preloadGeneration)return;
       try{
         await ensureDecoded(s);
         ok++;
       }catch(_){}
     }
-    setStatus(`Preloaded ${ok}/${sounds.length}.`, false);
+    if(generation!==catalogGeneration||run!==preloadGeneration)return;
+    setStatus(`Preloaded ${ok}/${sounds.length}.`+(decodeEvictions?" Decoded memory limited; verified disk cache may be used on demand.":"")+(cacheWriteFailures?" Some cache writes failed; check offline readiness.":""), false);
     renderPads();
   }
 

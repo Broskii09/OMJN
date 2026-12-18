@@ -406,3 +406,39 @@ test.describe("OMJN Phase 3F sponsor URL and layout continuity",()=>{
     expect(await viewer.evaluate(()=>window.__sponsorReads)).toBe(2);
   });
 });
+
+
+test("repeated Viewer sponsor transitions release object URLs",async({page,context})=>{
+  test.setTimeout(120000);
+  await page.goto("operator.html");await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+  await page.evaluate(async()=>{
+    const c=document.createElement("canvas");c.width=c.height=4;const x=c.getContext("2d");x.fillStyle="blue";x.fillRect(0,0,4,4);
+    await OMJN.putAsset("qa-soak-image",await new Promise(r=>c.toBlob(r,"image/png")));
+  });
+  const viewer=await context.newPage();
+  await viewer.addInitScript(()=>{
+    const create=URL.createObjectURL.bind(URL),revoke=URL.revokeObjectURL.bind(URL);
+    window.__urlProbe={created:0,revoked:0,live:new Set()};
+    URL.createObjectURL=blob=>{const url=create(blob);window.__urlProbe.created++;window.__urlProbe.live.add(url);return url;};
+    URL.revokeObjectURL=url=>{if(window.__urlProbe.live.delete(url))window.__urlProbe.revoked++;return revoke(url);};
+  });
+  await viewer.goto("viewer.html");
+  const cycles=Number(process.env.OMJN_VIEWER_SOAK_CYCLES||24);
+  test.setTimeout(Math.max(120000,cycles*4000));
+  for(let i=0;i<cycles;i++){
+    await page.evaluate(i=>{
+      const s=OMJN.loadState();
+      Object.assign(s.viewerPrefs.sponsorBug,{enabled:true,showLiveOnly:false,sourceType:"upload",uploadAssetId:"qa-soak-image",url:"",opacity:i%2?0.5:1});
+      if(!OMJN.publish(s))throw Error("publish");
+    },i);
+    await expect(viewer.locator("#sponsorLayer")).toBeVisible();
+    await page.evaluate(()=>{
+      const s=OMJN.loadState();s.viewerPrefs.sponsorBug.enabled=false;
+      if(!OMJN.publish(s))throw Error("publish");
+    });
+    await expect(viewer.locator("#sponsorLayer")).toBeHidden();
+    await expect.poll(()=>viewer.evaluate(()=>window.__urlProbe.live.size)).toBe(0);
+  }
+  const probe=await viewer.evaluate(()=>({created:window.__urlProbe.created,revoked:window.__urlProbe.revoked,live:window.__urlProbe.live.size}));
+  expect(probe.created).toBe(cycles);expect(probe.revoked).toBe(cycles);expect(probe.live).toBe(0);
+});

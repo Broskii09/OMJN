@@ -1937,3 +1937,124 @@ test.describe("OMJN Phase 3F offline Soundboard cache",()=>{
     expect(retained).toBe("corrupt cached bytes");
   });
 });
+
+
+test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
+  function tone(amplitude=12000){
+    const rate=8000,n=2400,wav=Buffer.alloc(44+n*2);
+    wav.write("RIFF");wav.writeUInt32LE(wav.length-8,4);wav.write("WAVEfmt ",8);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(rate,24);wav.writeUInt32LE(rate*2,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write("data",36);wav.writeUInt32LE(n*2,40);
+    for(let i=0;i<n;i++)wav.writeInt16LE(Math.round(amplitude*Math.sin(i*2*Math.PI*440/rate)),44+i*2);
+    return wav;
+  }
+  async function watchAudio(page){
+    await page.addInitScript(()=>{
+      const proto=AudioBufferSourceNode.prototype,start=proto.start,disconnect=AudioNode.prototype.disconnect;
+      window.__audioProbe={starts:0,ends:0,disconnects:0,peaks:[]};
+      proto.start=function(...args){
+        const result=start.apply(this,args);
+        if(this.buffer){
+          const data=this.buffer.getChannelData(0);let peak=0;for(let i=0;i<data.length;i++)peak=Math.max(peak,Math.abs(data[i]));
+          window.__audioProbe.starts++;window.__audioProbe.peaks.push(peak);
+          this.addEventListener("ended",()=>window.__audioProbe.ends++,{once:true});
+        }
+        return result;
+      };
+      AudioNode.prototype.disconnect=function(...args){const result=disconnect.apply(this,args);if(this instanceof AudioBufferSourceNode)window.__audioProbe.disconnects++;return result;};
+    });
+  }
+  async function settings(page){await require("./omjn-test-helpers").openSoundboardSettings(page);}
+  async function check(page,expected){
+    await expect.poll(async()=>{await page.locator("#sbCheckOffline").click();await expect(page.locator("#sbCheckOffline")).toBeEnabled();return page.locator("#sbOfflineStatus").textContent();}).toContain(expected);
+  }
+  async function play(page,n){
+    const pad=page.locator(".sbPad").filter({hasText:"QA tone"}).first();
+    await pad.click();
+    await expect.poll(()=>page.evaluate(()=>window.__audioProbe.ends)).toBe(n);
+    await expect(pad).toHaveAttribute("aria-pressed","false");
+  }
+  async function inventory(page,expected){
+    await page.locator("#sbCacheInventory").click();await expect(page.locator("#sbCacheInventory")).toBeEnabled();
+    await expect(page.locator("#sbCacheInventoryStatus")).toContainText(expected);
+  }
+  test("verified cached audio actually plays offline; revision changes, failed replacement and quota retain earlier bytes",async({page})=>{
+    test.setTimeout(90000);
+    await watchAudio(page);
+    let version="v1",mode="ok",requests=0;
+    await page.route("**/soundboard_manifest.json",r=>mode==="offline"?r.abort():r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"QA tone",url:"./qa-tone.wav",mimeType:"audio/wav",modifiedTime:version}]}]}}));
+    await page.route("**/qa-tone.wav",r=>{requests++;return mode==="offline"||mode==="fail"?r.abort():r.fulfill({contentType:"audio/wav",body:tone(version==="v1"?12000:3000)});});
+    await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("QA tone");
+    await settings(page);await check(page,"Verified playable cache: 1/1");
+    await inventory(page,"Scoped records: 1");
+    const count=requests;mode="offline";await page.reload();
+    await expect(page.locator("#sbPads")).toContainText("QA tone");
+    await settings(page);await page.locator("#sbSettingsClose").click();
+    await play(page,1);
+    expect(requests).toBe(count);
+    const peak=await page.evaluate(()=>window.__audioProbe.peaks[0]);expect(peak).toBeGreaterThan(0.2);
+
+    // Same positional ID and URL, new revision; network failure must not
+    // play the old buffer or remove its persistent record.
+    version="v2";mode="fail";await page.reload();await expect(page.locator("#sbPads")).toContainText("QA tone");
+    await settings(page);await check(page,"Verified playable cache: 0/1");await inventory(page,"Retained noncurrent keys: 1");
+    await page.locator("#sbSettingsClose").click();
+    await page.locator(".sbPad").filter({hasText:"QA tone"}).first().click();
+    await expect(page.locator("#sbStatus")).toContainText("Could not play");
+    expect(await page.evaluate(()=>window.__audioProbe.starts)).toBe(0);
+
+    // Inject a quota exception on the actual persistent put. Valid
+    // downloaded audio is still usable in memory, not reported on disk.
+    mode="ok";
+    await page.evaluate(()=>{
+      const original=IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put=function(record,...rest){
+        if(String(record?.id||"").startsWith(OMJN.scopedKey("soundboard.audio.v2.")))throw new DOMException("Injected audio quota failure","QuotaExceededError");
+        return original.call(this,record,...rest);
+      };
+      window.__restorePut=()=>{IDBObjectStore.prototype.put=original;};
+    });
+    await play(page,1);expect(await page.evaluate(()=>window.__audioProbe.peaks[0])).toBeLessThan(0.15);
+    await settings(page);await check(page,"Verified playable cache: 0/1");await inventory(page,"Cache write failures this session: 1 (QuotaExceededError)");
+    await expect(page.locator("#sbCacheInventoryStatus")).toContainText("Scoped records: 1");
+    await page.evaluate(()=>window.__restorePut());
+    await page.reload();await expect(page.locator("#sbPads")).toContainText("QA tone");
+    await settings(page);await check(page,"Verified playable cache: 1/1");await inventory(page,"Scoped records: 2");
+    await expect(page.locator("#sbCacheInventoryStatus")).toContainText("Retained noncurrent keys: 1");
+  });
+  test("same-tab Drive refresh invalidates a decoded buffer when file revision changes",async({page})=>{
+    await watchAudio(page);
+    let version="v1",requests=0;
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files?*",r=>r.fulfill({json:{files:[{id:"qa-drive-tone",name:"QA tone.wav",mimeType:"audio/wav",modifiedTime:version}]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files/qa-drive-tone?*",r=>{requests++;return r.fulfill({contentType:"audio/wav",body:tone(version==="v1"?12000:3000)});});
+    await page.goto("soundboard.html");await settings(page);
+    await page.locator("#sbApiKey").fill("qa-test-key");
+    await page.locator("#sbFolder").fill("qa-test-folder");
+    await page.locator("#sbRefresh").click();await expect(page.locator("#sbPads")).toContainText("QA tone");
+    await check(page,"Verified playable cache: 1/1");
+    await page.locator("#sbSettingsClose").click();await play(page,1);
+    const count=requests;
+    version="v2";await settings(page);await page.locator("#sbRefresh").click();
+    await expect.poll(()=>requests).toBeGreaterThan(count);
+    await check(page,"Verified playable cache: 1/1");await inventory(page,"Scoped records: 2");
+    await page.locator("#sbSettingsClose").click();await play(page,2);
+    const peaks=await page.evaluate(()=>window.__audioProbe.peaks);
+    expect(peaks[0]).toBeGreaterThan(0.2);expect(peaks[1]).toBeLessThan(0.15);
+  });
+  test("repeated real Web Audio playback releases source nodes and retains one decoded cache entry",async({page})=>{
+    test.setTimeout(120000);
+    await watchAudio(page);
+    let downloads=0;
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"QA tone",url:"./qa-tone.wav",mimeType:"audio/wav",modifiedTime:"soak-v1"}]}]}}));
+    await page.route("**/qa-tone.wav",r=>{downloads++;return r.fulfill({contentType:"audio/wav",body:tone()});});
+    await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("QA tone");
+    await settings(page);await check(page,"Verified playable cache: 1/1");await page.locator("#sbSettingsClose").click();
+    const initial=downloads;
+    const cycles=Number(process.env.OMJN_AUDIO_SOAK_CYCLES||24);
+    test.setTimeout(Math.max(120000,cycles*2500));
+    for(let i=1;i<=cycles;i++)await play(page,i);
+    const probe=await page.evaluate(()=>window.__audioProbe);
+    expect(probe.starts).toBe(cycles);expect(probe.ends).toBe(cycles);expect(probe.disconnects).toBe(cycles);
+    expect(downloads).toBe(initial);
+    await settings(page);await inventory(page,"Decoded cache: 1 buffers");await expect(page.locator("#sbCacheInventoryStatus")).toContainText("Active audio nodes: 0");
+  });
+});
