@@ -23,23 +23,13 @@ async function freshBrowserContext(browser,options){
 }
 
 const test=process.env.OMJN_BROWSER==="webkit"?base.test.extend({
-  context:async({playwright,baseURL,timezoneId,viewport,acceptDownloads,headless,contextOptions},use,testInfo)=>{
+  context:async({playwright,baseURL,timezoneId,viewport,acceptDownloads,headless,contextOptions},use)=>{
     const context=await persistentContext(playwright.webkit,{...contextOptions,baseURL,timezoneId,viewport,acceptDownloads,headless});
-    try{
-      await context.tracing.start({screenshots:true,snapshots:true,sources:true});
-      await use(context);
-    }finally{
-      try{
-        if(testInfo.status!==testInfo.expectedStatus){
-          for(const [i,page] of context.pages().entries()){
-            try{await page.screenshot({path:testInfo.outputPath("native-webkit-"+i+".png"),timeout:5000});}catch(_){}
-          }
-          const tracePath=testInfo.outputPath("native-webkit-trace.zip");
-          await context.tracing.stop({path:tracePath});
-          await testInfo.attach("native WebKit trace",{path:tracePath,contentType:"application/zip"});
-        }else await context.tracing.stop();
-      }finally{await context.close();}
-    }
+    // The Playwright Test runner owns tracing and failure screenshots via
+    // playwright.config.js. Do not start or stop a second trace here:
+    // runner teardown collects its own trace chunks when the context closes.
+    try{await use(context);}
+    finally{await context.close();}
   }
 }):base.test;
 
