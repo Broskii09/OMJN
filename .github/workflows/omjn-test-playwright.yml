@@ -134,12 +134,18 @@ jobs:
   compatibility:
     name: Extended compatibility (${{ matrix.browser }})
     if: github.repository == 'Broskii09/OMJN' && (github.ref == 'refs/heads/omjn-phase3-state-reliability' || github.head_ref == 'omjn-phase3-state-reliability')
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, firefox, webkit]
+        include:
+          - browser: chromium
+            os: ubuntu-24.04
+          - browser: firefox
+            os: ubuntu-24.04
+          - browser: webkit
+            os: macos-15
     env:
       OMJN_BROWSER: ${{ matrix.browser }}
       OMJN_AUDIO_SOAK_CYCLES: 600
@@ -158,7 +164,24 @@ jobs:
           cache: npm
           cache-dependency-path: OMJN/TEST/package-lock.json
       - run: npm ci --no-audit --no-fund
-      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Install browser and system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Install browser (macOS)
+        if: runner.os == 'macOS'
+        run: npx playwright install ${{ matrix.browser }}
+      - name: Start real audio backend for Firefox
+        if: matrix.browser == 'firefox'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl info
+          pactl load-module module-null-sink sink_name=omjn_ci
+          pactl set-default-sink omjn_ci
+          pactl list short sinks
+      - name: Validate scoped release tooling
+        run: node --test scripts/release.test.cjs
       - name: Run complete suite with 600 Viewer and 600 Soundboard cycles
         run: |
           mkdir -p test-results
