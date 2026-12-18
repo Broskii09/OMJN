@@ -130,3 +130,46 @@ jobs:
           path: OMJN/TEST/test-results/
           if-no-files-found: ignore
           retention-days: 30
+
+  compatibility:
+    name: Extended compatibility (${{ matrix.browser }})
+    if: github.repository == 'Broskii09/OMJN' && (github.ref == 'refs/heads/omjn-phase3-state-reliability' || github.head_ref == 'omjn-phase3-state-reliability')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    env:
+      OMJN_BROWSER: ${{ matrix.browser }}
+      OMJN_AUDIO_SOAK_CYCLES: 600
+      OMJN_VIEWER_SOAK_CYCLES: 600
+      PLAYWRIGHT_HTML_OPEN: never
+    defaults:
+      run:
+        working-directory: OMJN/TEST
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: OMJN/TEST/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Run complete suite with 600 Viewer and 600 Soundboard cycles
+        run: |
+          mkdir -p test-results
+          set -o pipefail
+          npm run test:smoke:all -- --reporter=list,html 2>&1 | tee test-results/compatibility.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: omjn-compatibility-${{ matrix.browser }}-${{ github.run_id }}
+          path: |
+            OMJN/TEST/playwright-report/
+            OMJN/TEST/test-results/
+          if-no-files-found: warn
+          retention-days: 30
