@@ -1123,7 +1123,7 @@ function setStatus(msg, isErr=false){
     return out;
   }
 
-  function indexSounds(){
+  function indexSounds({partial=false}={}){
     soundById = new Map();
     for(const c of categories){
       for(const s of c.sounds){
@@ -1137,7 +1137,7 @@ function setStatus(msg, isErr=false){
       }
     }
     for(const [id,entry] of soundCache){const sound=soundById.get(id);if(!sound||entry.identity!==soundIdentity(sound))soundCache.delete(id);}
-    pruneFavRecents();
+    if(!partial)pruneFavRecents();
     computeHotkeys();
   }
 
@@ -1437,15 +1437,52 @@ function setStatus(msg, isErr=false){
   }
 
   // ---- Playback ----
+  const MAX_DECODE_JOBS=4,MAX_DECODE_QUEUE=64;
+  let activeDecodeJobs=0;
+  const decodeQueue=[];
+  async function withDecodeSlot(work){
+    if(activeDecodeJobs>=MAX_DECODE_JOBS){
+      if(decodeQueue.length>=MAX_DECODE_QUEUE)throw Error("Audio loading queue full; try again.");
+      await new Promise(resolve=>decodeQueue.push(resolve));
+    }else activeDecodeJobs++;
+    try{return await work();}
+    finally{
+      const next=decodeQueue.shift();
+      if(next)next();else activeDecodeJobs--;
+    }
+  }
+  async function boundedAudioBlob(response){
+    if(Number(response.headers.get("content-length")||0)>AUDIO_CACHE_LIMIT)throw Error("Audio file exceeds cache size limit.");
+    if(!response.body?.getReader){
+      const blob=await response.blob();
+      if(!blob.size||blob.size>AUDIO_CACHE_LIMIT)throw Error("Audio file size invalid.");
+      return blob;
+    }
+    const reader=response.body.getReader(),chunks=[];
+    let size=0;
+    try{
+      while(true){
+        const {done,value}=await reader.read();
+        if(done)break;
+        size+=value.byteLength;
+        if(size>AUDIO_CACHE_LIMIT)throw Error("Audio file exceeds cache size limit.");
+        chunks.push(value);
+      }
+      if(!size)throw Error("Audio file size invalid.");
+      return new Blob(chunks,{type:response.headers.get("content-type")||""});
+    }catch(error){try{await reader.cancel();}catch(_){}throw error;}
+    finally{reader.releaseLock();}
+  }
   async function ensureDecoded(sound){
     const identity=soundIdentity(sound);
     let entry=soundCache.get(sound.id);
-    if(entry?.identity===identity&&entry.buffer){soundCache.delete(sound.id);soundCache.set(sound.id,entry);return entry.buffer;}
+    if(entry?.identity===identity&&entry.buffer&&!entry.legacy){soundCache.delete(sound.id);soundCache.set(sound.id,entry);return entry.buffer;}
     if(entry?.identity===identity&&entry.loading&&entry.promise)return entry.promise;
     entry={meta:sound,identity,buffer:null,loading:true,promise:null};
     soundCache.set(sound.id,entry);updateLoadLabel(sound.id);
     entry.promise=(async()=>{
-      try{
+      try{return await withDecodeSlot(async()=>{
+        if(soundCache.get(sound.id)!==entry)throw Error("Audio load superseded.");
         let key=null,blob=null,buf=null,verifiedRecord=false;
         try{key=await audioCacheKey(sound);}catch(_){}
         if(key){
@@ -1459,9 +1496,7 @@ function setStatus(msg, isErr=false){
             if(!sound.downloadUrl)throw Error("No verified cached audio; reconnect and refresh the catalog.");
             const response=await fetch(sound.downloadUrl);
             if(!response.ok)throw Error("Download failed ("+response.status+").");
-            if(Number(response.headers.get("content-length")||0)>AUDIO_CACHE_LIMIT)throw Error("Audio file exceeds cache size limit.");
-            blob=await response.blob();
-            if(!blob.size||blob.size>AUDIO_CACHE_LIMIT)throw Error("Audio file size invalid.");
+            blob=await boundedAudioBlob(response);
             buf=await ctx.decodeAudioData(await blob.arrayBuffer());
           }catch(error){
             blob=null;
@@ -1479,7 +1514,7 @@ function setStatus(msg, isErr=false){
           catch(error){noteCacheWriteFailure(error);console.warn("Audio decoded but could not be cached:",error);}
         }
         entry.buffer=buf;return buf;
-      }catch(error){
+      });}catch(error){
         if(soundCache.get(sound.id)===entry)soundCache.delete(sound.id);
         throw error;
       }finally{entry.loading=false;entry.promise=null;trimDecodedCache();updateLoadLabel(sound.id);}
@@ -1522,6 +1557,8 @@ function setStatus(msg, isErr=false){
       const buffer = await ensureDecoded(sound);
       if(generation!==playbackGeneration)return;
       if(soundIdentity(soundById.get(sound.id)||{})!==soundIdentity(sound))throw Error("Sound changed during loading; choose the current pad again.");
+      // Multiple pending requests can resolve together; non-layered pads must not stack.
+      if(isSoundPlaying(sound.id)&&!isRepeatClickLayeringEnabled(sound.id))return;
       const src = ctx.createBufferSource();
       src.buffer = buffer;
 
@@ -1942,7 +1979,7 @@ async function refreshFromDrive(){
   driveRefreshController?.abort();
   const controller=new AbortController();driveRefreshController=controller;
   const budget={entries:0},seenSounds=new Set();
-  const uniqueAudio=f=>{if(isFolder(f)||!isAudio(f)||seenSounds.has(f.id))return false;seenSounds.add(f.id);return true;};
+  const uniqueAudio=f=>{if(isFolder(f)||!isAudio(f)||seenSounds.has(f.id))return false;if(seenSounds.size>=4096)throw Error("Drive audio catalog exceeds safe 4096-sound limit.");seenSounds.add(f.id);return true;};
   const requested=++catalogGeneration;let incomplete=false;
   try{
     const rootChildren = await driveList(apiKey, folderId,controller.signal,budget);
@@ -2000,7 +2037,7 @@ async function refreshFromDrive(){
     }
     categories = cats;catalogMode=incomplete?"partial Drive":"online Drive";activeDriveFolder=folderId;
     if(!incomplete)saveCatalog("drive:"+folderId);
-    indexSounds();
+    indexSounds({partial:incomplete});
     activeCategoryId = "__all";
     setSearchQuery("");
     selectedIdx = -1;
