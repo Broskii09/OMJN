@@ -1049,7 +1049,9 @@ function setStatus(msg, isErr=false){
   // ---- Search / filter state ----
   let searchQuery = "";
   let selectedIdx = -1;
-  let lastRendered = []; // sound objects in current view order
+  let lastRendered = []; // all matching sound objects, not just mounted pads
+  const PAD_PAGE_SIZE=200;
+  let padPage=0,padViewKey="";
 
   // Normalization helpers (fast fuzzy search)
   const HAS_UNICODE = (() => {
@@ -1130,7 +1132,7 @@ function setStatus(msg, isErr=false){
   }
 
   function indexSounds({partial=false}={}){
-    soundById = new Map();
+    soundById = new Map();padPage=0;padViewKey="";
     for(const c of categories){
       for(const s of c.sounds){
         s._catLabel = c.label;
@@ -1204,6 +1206,22 @@ function setStatus(msg, isErr=false){
     return categories.find(c => c.id === activeCategoryId)?.sounds || [];
   }
 
+  function updatePadPages(total){
+    const nav=document.getElementById("sbPadPages");if(!nav)return;
+    const pages=Math.max(1,Math.ceil(total/PAD_PAGE_SIZE));
+    nav.hidden=pages<=1;nav.style.display=pages<=1?"none":"flex";
+    document.getElementById("sbPadPagePrev").disabled=padPage<=0;
+    document.getElementById("sbPadPageNext").disabled=padPage>=pages-1;
+    document.getElementById("sbPadPageLabel").textContent=`Showing ${total?padPage*PAD_PAGE_SIZE+1:0}–${Math.min(total,(padPage+1)*PAD_PAGE_SIZE)} of ${total}`;
+  }
+  function changePadPage(delta){
+    const next=Math.max(0,Math.min(Math.ceil(lastRendered.length/PAD_PAGE_SIZE)-1,padPage+delta));
+    if(next===padPage)return;
+    padPage=next;selectedIdx=searchQuery.trim()?padPage*PAD_PAGE_SIZE:-1;
+    renderPads();els.pads.scrollTop=0;
+  }
+  document.getElementById("sbPadPagePrev")?.addEventListener("click",()=>changePadPage(-1));
+  document.getElementById("sbPadPageNext")?.addEventListener("click",()=>changePadPage(1));
   function renderPads(){
     els.pads.innerHTML = "";
     const q = String(searchQuery || "").trim();
@@ -1242,9 +1260,15 @@ function setStatus(msg, isErr=false){
     }
 
     lastRendered = soundsToShow;
+    const viewKey=JSON.stringify([activeCategoryId,qNorm]);
+    if(viewKey!==padViewKey){padPage=0;padViewKey=viewKey;}
     if(selectedIdx >= lastRendered.length){
-      selectedIdx = qNorm ? 0 : -1;
+      selectedIdx = qNorm&&lastRendered.length ? 0 : -1;
     }
+    padPage=Math.max(0,Math.min(padPage,Math.ceil(lastRendered.length/PAD_PAGE_SIZE)-1));
+    if(selectedIdx>=0)padPage=Math.floor(selectedIdx/PAD_PAGE_SIZE);
+    const pageStart=padPage*PAD_PAGE_SIZE,pageEnd=Math.min(soundsToShow.length,pageStart+PAD_PAGE_SIZE);
+    updatePadPages(soundsToShow.length);
 
     if(!soundsToShow.length){
       const empty = document.createElement("div");
@@ -1256,7 +1280,8 @@ function setStatus(msg, isErr=false){
       return;
     }
 
-    for(let i=0; i<soundsToShow.length; i++){
+    const fragment=document.createDocumentFragment();
+    for(let i=pageStart; i<pageEnd; i++){
       const s = soundsToShow[i];
       const wrap = document.createElement("div");
       wrap.className = "sbPadWrap" + (i === selectedIdx ? " selected" : "");
@@ -1390,24 +1415,28 @@ function setStatus(msg, isErr=false){
 
       wrap.appendChild(pad);
       wrap.appendChild(controls);
-      els.pads.appendChild(wrap);
+      fragment.appendChild(wrap);
     }
-
+    els.pads.appendChild(fragment);
+    for(let i=pageStart;i<pageEnd;i++)updateLoadLabel(soundsToShow[i].id);
     updateSelected(false);
   }
 
   function updateSelected(doScroll){
-    const wraps = [...document.querySelectorAll(".sbPadWrap")];
-    wraps.forEach((w, idx) => w.classList.toggle("selected", idx === selectedIdx));
+    const wraps = [...els.pads.querySelectorAll(".sbPadWrap")];
+    const localIdx=selectedIdx-padPage*PAD_PAGE_SIZE;
+    wraps.forEach((w, idx) => w.classList.toggle("selected", idx === localIdx));
     if(doScroll){
-      const sel = wraps[selectedIdx];
+      const sel = wraps[localIdx];
       if(sel) sel.scrollIntoView({ block:"nearest", behavior:"smooth" });
     }
   }
 
   function clampSelected(delta){
     if(!lastRendered.length) return;
-    selectedIdx = Math.max(0, Math.min(lastRendered.length - 1, selectedIdx + delta));
+    const start=selectedIdx<0?padPage*PAD_PAGE_SIZE-1:selectedIdx;
+    selectedIdx = Math.max(0, Math.min(lastRendered.length - 1, start + delta));
+    if(Math.floor(selectedIdx/PAD_PAGE_SIZE)!==padPage)renderPads();
     updateSelected(true);
   }
 
@@ -2607,7 +2636,7 @@ initEmbeds();
 
   // Tick timer display
 
-  OMJN.setRefreshGuard(()=>playing.size||pendingSoundPlays||offlineScanBusy?"Wait for Soundboard playback or pending audio.":"");
+  OMJN.setRefreshGuard(()=>activeAudioNodes.size||pendingSoundPlays||offlineScanBusy?"Wait for Soundboard playback or pending audio.":"");
   setInterval(renderMeta, 250);
   renderMeta();
 
