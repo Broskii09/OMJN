@@ -1897,3 +1897,43 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
     expect(result[0]).toContain("Archive size");expect(result[1]).toContain("unfrozen running timer");
   });
 });
+
+
+test.describe("OMJN Phase 3F offline Soundboard cache",()=>{
+  test("verified local audio and catalog survive manifest and audio request failure after reload",async({page})=>{
+    const wav=Buffer.alloc(44+3200);
+    wav.write("RIFF");wav.writeUInt32LE(wav.length-8,4);wav.write("WAVEfmt ",8);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(8000,24);wav.writeUInt32LE(16000,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write("data",36);wav.writeUInt32LE(3200,40);
+    let disconnected=false,downloads=0;
+    await page.route("**/soundboard_manifest.json",r=>disconnected?r.abort():r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"Offline QA",url:"./qa-offline.wav",mimeType:"audio/wav"}]}]}}));
+    await page.route("**/qa-offline.wav",r=>{downloads++;return disconnected?r.abort():r.fulfill({contentType:"audio/wav",body:wav});});
+    await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("Offline QA");
+    await expect.poll(()=>page.evaluate(async()=>!!localStorage.getItem(OMJN.scopedKey("soundboard.catalog.v1.local")))).toBe(true);
+    const {openSoundboardSettings}=require("./omjn-test-helpers");await openSoundboardSettings(page);
+    await expect.poll(async()=>{
+      await page.locator("#sbCheckOffline").click();await expect(page.locator("#sbCheckOffline")).toBeEnabled();
+      return await page.locator("#sbOfflineStatus").textContent();
+    }).toContain("Verified playable cache: 1/1");
+    const count=downloads;disconnected=true;await page.reload();
+    await expect(page.locator("#sbPads")).toContainText("Offline QA");
+    await openSoundboardSettings(page);await page.locator("#sbCheckOffline").click();
+    await expect(page.locator("#sbOfflineStatus")).toContainText("Verified playable cache: 1/1");
+    expect(downloads).toBe(count);
+    const persisted=await page.evaluate(()=>localStorage.getItem(OMJN.scopedKey("soundboard.catalog.v1.local")));
+    expect(persisted).not.toContain("downloadUrl");expect(persisted).not.toContain("apiKey");
+    // Corrupt the payload while retaining its original digest. A readiness
+    // scan must reject it without deleting or silently rewriting the record.
+    const corrupt=await page.evaluate(async()=>{
+      const db=await new Promise((resolve,reject)=>{const req=indexedDB.open("omjn_soundboard",1);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
+      return new Promise((resolve,reject)=>{
+        const tx=db.transaction("files","readwrite"),store=tx.objectStore("files"),req=store.openCursor();let key=null;
+        req.onsuccess=()=>{const c=req.result;if(!c)return;if(String(c.key).startsWith(OMJN.scopedKey("soundboard.audio.v2."))){key=c.key;const old=c.value;c.update({...old,blob:new Blob(["corrupt cached bytes"],{type:"audio/wav"})});}else c.continue();};
+        tx.oncomplete=()=>{db.close();resolve(key);};tx.onabort=()=>{db.close();reject(tx.error);};
+      });
+    });
+    expect(corrupt).toBeTruthy();
+    await page.locator("#sbCheckOffline").click();await expect(page.locator("#sbOfflineStatus")).toContainText("Invalid/unavailable: 1");
+    expect(downloads).toBe(count);
+    const retained=await page.evaluate(async key=>{const db=await new Promise(resolve=>{const req=indexedDB.open("omjn_soundboard",1);req.onsuccess=()=>resolve(req.result);});const record=await new Promise(resolve=>{const tx=db.transaction("files","readonly"),req=tx.objectStore("files").get(key);req.onsuccess=()=>resolve(req.result);});db.close();return record?.blob?.text();},corrupt);
+    expect(retained).toBe("corrupt cached bytes");
+  });
+});

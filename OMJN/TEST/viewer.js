@@ -122,9 +122,13 @@
 
   // Operator uses this to show Viewer connection status
   const VIEWER_HEARTBEAT_KEY = OMJN.scopedKey("viewerHeartbeat.v1");
-  setInterval(() => {
-    try { localStorage.setItem(VIEWER_HEARTBEAT_KEY, String(Date.now())); } catch (_) {}
-  }, 1000);
+  let heartbeatSuspended=false;
+  function writeViewerHeartbeat(){if(!heartbeatSuspended)try{localStorage.setItem(VIEWER_HEARTBEAT_KEY,String(Date.now()));}catch(_){}}
+  writeViewerHeartbeat();setInterval(writeViewerHeartbeat,1000);
+  window.addEventListener("pagehide",()=>{heartbeatSuspended=true;});
+  window.addEventListener("pageshow",()=>{heartbeatSuspended=false;writeViewerHeartbeat();});
+  window.addEventListener("focus",writeViewerHeartbeat);
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden)writeViewerHeartbeat();});
 
   setupSplashLeftFallback();
   try{ el.bg?.style?.removeProperty("background-image"); }catch(_){ }
@@ -446,6 +450,7 @@
   let lastSponsorKey = null;
   let sponsorLoadToken = 0;
   let cancelSponsorProbe=null;
+  let currentSponsorMediaKey=null;
 
   // Crowd prompts runtime (local auto-hide)
   let crowdVisible = false;
@@ -1244,6 +1249,7 @@
   }
   function hideSponsor(reason) {
     invalidateSponsorProbe();
+    currentSponsorMediaKey=null;
     if (el.sponsorLayer) el.sponsorLayer.style.display = "none";
     if (currentSponsorObjectUrl) {
       try { URL.revokeObjectURL(currentSponsorObjectUrl); } catch (_) {}
@@ -1364,6 +1370,10 @@
     el.sponsorBug.style.setProperty("--sponsorCap", sponsorCapPx + "px");
     el.sponsorBug.style.opacity = String(opacity);
 
+    // Layout-only revisions need not reload a decoded, unchanged image.
+    const mediaKey=JSON.stringify([cfg.sourceType||"upload",cfg.uploadAssetId||null,url]);
+    if(currentSponsorMediaKey===mediaKey&&el.sponsorImg.complete&&el.sponsorImg.naturalWidth>0&&el.sponsorLayer.style.display!=="none")return;
+    currentSponsorMediaKey=null;
     // Do not show superseded content while replacement media is pending.
     el.sponsorLayer.style.display="none";
     writeSponsorStatus({ok:false,hidden:true,reason:"loading"});
@@ -1409,6 +1419,10 @@
     if(loaded){
       if(used==="upload")currentSponsorObjectUrl=candidate;
       el.sponsorImg.onload=null;el.sponsorImg.onerror=null;el.sponsorImg.src=candidate;
+      try{if(typeof el.sponsorImg.decode==="function")await el.sponsorImg.decode();}
+      catch(_){if(tok===sponsorLoadToken){hideSponsor("decode-failed");writeSponsorStatus({ok:false,hidden:true,source:used,error:"decode-failed"});}return;}
+      if(tok!==sponsorLoadToken)return;
+      currentSponsorMediaKey=mediaKey;
       el.sponsorLayer.style.display="block";
       writeSponsorStatus({ok:true,hidden:false,source:used});
     }else{
@@ -2036,6 +2050,7 @@ function renderStateDriven() {
     } else if (isAd) {
       // Ad mode: full-screen image, no timer/next/deck/sponsor/viz/footer
       showLiveShell(false);
+      setMedia(null).catch(()=>{});
       setAdVisible(true);
       renderAdSlot(cur).catch(() => {});
     } else {
@@ -2203,6 +2218,16 @@ function renderStateDriven() {
     transition:!!(transitionCtx?.active&&!transitionCtx.cutDone),sync:OMJN.getSyncStatus().status,
     ad:adDiagnostic,sponsor:sponsorDiagnostic,performerImageReady:!!(el.mediaImg?.naturalWidth&&el.mediaImg.style.display!=="none")
   }));
+
+  // On a long scheduling gap or clock anomaly, settle obsolete transition FX
+  // against the latest canonical state. Never replay an active video on wake.
+  function reconcileViewerAfterGap(){
+    OMJN.reconcileState();
+    if(transitionCtx){const ctx=transitionCtx;transitionCtx=null;try{ctx.cancel?.();}catch(_){}hideFxTransition();}
+    state=realState;applyViewerScale();renderStateDriven();writeViewerHeartbeat();
+  }
+  window.addEventListener("omjn:clock-gap",reconcileViewerAfterGap);
+  window.addEventListener("omjn:clock-discontinuity",reconcileViewerAfterGap);
 
   // Cheap live timer updates
   setInterval(updateTimerAndCues, 120);

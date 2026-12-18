@@ -377,3 +377,32 @@ test.describe("OMJN Phase 3F sponsor rendering generation",()=>{
     await expect(viewer.locator("#sponsorLayer")).toBeHidden();
   });
 });
+
+
+test.describe("OMJN Phase 3F sponsor URL and layout continuity",()=>{
+  test("layout-only sponsor update preserves decoded image; Crowd Prompt suppression can recover",async({page,context})=>{
+    await page.goto("operator.html");await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    await page.evaluate(async()=>{
+      const c=document.createElement("canvas");c.width=c.height=4;const x=c.getContext("2d");x.fillStyle="blue";x.fillRect(0,0,4,4);
+      await OMJN.putAsset("qa-sponsor-layout",await new Promise(r=>c.toBlob(r,"image/png")));
+    });
+    const viewer=await context.newPage();await viewer.goto("viewer.html");
+    await viewer.evaluate(()=>{const get=OMJN.getAsset;window.__sponsorReads=0;OMJN.getAsset=async id=>{if(id==="qa-sponsor-layout")window.__sponsorReads++;return get(id);};});
+    const configure=(action)=>page.evaluate(action=>{
+      const s=OMJN.loadState();
+      Object.assign(s.viewerPrefs.sponsorBug,{enabled:true,showLiveOnly:false,sourceType:"upload",uploadAssetId:"qa-sponsor-layout",url:""});
+      if(action==="layout")s.viewerPrefs.sponsorBug.opacity=0.5;
+      if(action==="crowd")s.viewerPrefs.crowdPrompts.enabled=true;
+      if(action==="clear")s.viewerPrefs.crowdPrompts.enabled=false;
+      if(!OMJN.publish(s))throw Error("publish");
+    },action);
+    await configure("initial");await expect(viewer.locator("#sponsorLayer")).toBeVisible();
+    const src=await viewer.locator("#sponsorImg").getAttribute("src");
+    await configure("layout");await expect(viewer.locator("#sponsorBug")).toHaveCSS("opacity","0.5");
+    expect(await viewer.locator("#sponsorImg").getAttribute("src")).toBe(src);
+    expect(await viewer.evaluate(()=>window.__sponsorReads)).toBe(1);
+    await configure("crowd");await expect(viewer.locator("#sponsorLayer")).toBeHidden();
+    await configure("clear");await expect(viewer.locator("#sponsorLayer")).toBeVisible();
+    expect(await viewer.evaluate(()=>window.__sponsorReads)).toBe(2);
+  });
+});

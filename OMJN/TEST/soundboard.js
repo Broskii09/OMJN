@@ -723,35 +723,31 @@ function setStatus(msg, isErr=false){
     });
   }
 
-  async function idbGet(id){
-    const db = await openDB();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE, "readonly");
-      const st = tx.objectStore(STORE);
-      const rq = st.get(id);
-      rq.onsuccess = () => resolve(rq.result || null);
-      rq.onerror = () => resolve(null);
+  async function cacheTransaction(mode,operation){
+    const db=await openDB();
+    return new Promise((resolve,reject)=>{
+      let tx,request;
+      try{
+        tx=db.transaction(STORE,mode);request=operation(tx.objectStore(STORE));
+        tx.oncomplete=()=>{db.close();resolve(request.result);};
+        tx.onabort=()=>{db.close();reject(tx.error||Error("Audio cache transaction aborted."));};
+      }catch(error){db.close();reject(error);}
     });
   }
-
-  async function idbPut(rec){
-    const db = await openDB();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE, "readwrite");
-      tx.objectStore(STORE).put(rec);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-    });
+  async function idbGet(id){return (await cacheTransaction("readonly",store=>store.get(id)))||null;}
+  async function idbPut(rec){await cacheTransaction("readwrite",store=>store.put(rec));return true;}
+  async function audioHash(bytes){
+    if(!globalThis.crypto?.subtle)throw Error("Cache integrity requires a secure context.");
+    return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),x=>x.toString(16).padStart(2,"0")).join("");
   }
-
-  async function idbDelete(id){
-    const db = await openDB();
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE, "readwrite");
-      tx.objectStore(STORE).delete(id);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-    });
+  const AUDIO_CACHE_LIMIT=48*1024*1024;
+  function soundIdentity(sound){return JSON.stringify([sound.id,sound.modifiedTime||"",sound.sourceKey||"drive:"+sound.id]);}
+  async function audioCacheKey(sound){return OMJN.scopedKey("soundboard.audio.v2."+await audioHash(new TextEncoder().encode(soundIdentity(sound))));}
+  async function verifiedAudioBytes(rec,sound){
+    if(!(rec?.blob instanceof Blob)||!rec.blob.size||rec.blob.size>AUDIO_CACHE_LIMIT||rec.identity!==soundIdentity(sound)||typeof rec.sha256!=="string")throw Error("Audio cache metadata invalid.");
+    const bytes=await rec.blob.arrayBuffer();
+    if(await audioHash(bytes)!==rec.sha256)throw Error("Audio cache digest mismatch.");
+    return bytes;
   }
 
   // ---- Drive API helpers ----
@@ -1410,66 +1406,49 @@ function setStatus(msg, isErr=false){
 
   // ---- Playback ----
   async function ensureDecoded(sound){
-    let entry = soundCache.get(sound.id);
-    if(entry?.buffer) return entry.buffer;
-    if(entry?.loading && entry?.promise) return entry.promise;
-
-    entry = { meta: sound, buffer:null, loading:true, promise:null };
-    soundCache.set(sound.id, entry);
-    updateLoadLabel(sound.id);
-
-    entry.promise = (async () => {
+    const identity=soundIdentity(sound);
+    let entry=soundCache.get(sound.id);
+    if(entry?.identity===identity&&entry.buffer)return entry.buffer;
+    if(entry?.identity===identity&&entry.loading&&entry.promise)return entry.promise;
+    entry={meta:sound,identity,buffer:null,loading:true,promise:null};
+    soundCache.set(sound.id,entry);updateLoadLabel(sound.id);
+    entry.promise=(async()=>{
       try{
-        // IndexedDB hit?
-        const cached = await idbGet(sound.id);
-        let blob = cached?.blob || null;
-        const same = cached && cached.modifiedTime === sound.modifiedTime;
-        let usedCachedBlob = !!(blob && same);
-
-        async function fetchFreshBlob(){
-          if(!sound.downloadUrl) throw new Error("Missing sound file URL.");
-          const r = await fetch(sound.downloadUrl);
-          if(!r.ok) throw new Error(`Download failed (${r.status})`);
-          const freshBlob = await r.blob();
-          if(!freshBlob || !freshBlob.size) throw new Error("Downloaded audio file was empty.");
-          await idbPut({ id:sound.id, name:sound.name, modifiedTime:sound.modifiedTime, mimeType:sound.mimeType, blob:freshBlob });
-          return freshBlob;
+        let key=null,blob=null,buf=null;
+        try{key=await audioCacheKey(sound);}catch(_){}
+        if(key){
+          try{
+            const rec=await idbGet(key);
+            if(rec)buf=await ctx.decodeAudioData(await verifiedAudioBytes(rec,sound));
+          }catch(_){/* Retain original bytes until validated replacement exists. */}
         }
-
-        async function decodeBlob(sourceBlob){
-          const ab = await sourceBlob.arrayBuffer();
-          return ctx.decodeAudioData(ab.slice(0));
+        if(!buf&&String(sound.sourceKey||"").startsWith("drive:")){
+          try{
+            const old=await idbGet(sound.id);
+            if(old?.modifiedTime===sound.modifiedTime&&old.blob instanceof Blob&&old.blob.size&&old.blob.size<=AUDIO_CACHE_LIMIT){
+              blob=old.blob;buf=await ctx.decodeAudioData(await blob.arrayBuffer());
+            }
+          }catch(_){blob=null;}
         }
-
-        if(!blob || !same){
-          blob = await fetchFreshBlob();
-          usedCachedBlob = false;
+        if(!buf){
+          if(!sound.downloadUrl)throw Error("No verified cached audio; reconnect and refresh the catalog.");
+          const response=await fetch(sound.downloadUrl);
+          if(!response.ok)throw Error("Download failed ("+response.status+").");
+          if(Number(response.headers.get("content-length")||0)>AUDIO_CACHE_LIMIT)throw Error("Audio file exceeds cache size limit.");
+          blob=await response.blob();
+          if(!blob.size||blob.size>AUDIO_CACHE_LIMIT)throw Error("Audio file size invalid.");
+          buf=await ctx.decodeAudioData(await blob.arrayBuffer());
         }
-
-        let buf;
-        try{
-          buf = await decodeBlob(blob);
-        }catch(decodeErr){
-          if(!usedCachedBlob) throw decodeErr;
-          await idbDelete(sound.id);
-          blob = await fetchFreshBlob();
-          buf = await decodeBlob(blob);
+        if(blob&&key){
+          try{await idbPut({id:key,identity,modifiedTime:sound.modifiedTime,blob,sha256:await audioHash(await blob.arrayBuffer())});}
+          catch(error){console.warn("Audio decoded but could not be cached:",error);}
         }
-        entry.buffer = buf;
-        return buf;
-      }catch(err){
-        soundCache.delete(sound.id);
-        throw err;
-      }finally{
-        entry.loading = false;
-        entry.promise = null;
-        if(soundCache.get(sound.id) === entry){
-          soundCache.set(sound.id, entry);
-        }
-        updateLoadLabel(sound.id);
-      }
+        entry.buffer=buf;return buf;
+      }catch(error){
+        if(soundCache.get(sound.id)===entry)soundCache.delete(sound.id);
+        throw error;
+      }finally{entry.loading=false;entry.promise=null;updateLoadLabel(sound.id);}
     })();
-
     return entry.promise;
   }
 
@@ -1505,6 +1484,7 @@ function setStatus(msg, isErr=false){
       }
 
       const buffer = await ensureDecoded(sound);
+      if(soundIdentity(soundById.get(sound.id)||{})!==soundIdentity(sound))throw Error("Sound changed during loading; choose the current pad again.");
       const src = ctx.createBufferSource();
       src.buffer = buffer;
 
@@ -1701,6 +1681,60 @@ function setStatus(msg, isErr=false){
 
   
   // ---- Local manifest fallback ----
+  const CATALOG_KEY=OMJN.scopedKey("soundboard.catalog.v1.");
+  let catalogGeneration=0,catalogMode="none",offlineScanBusy=false;
+  function saveCatalog(source){
+    try{
+      const clean=categories.map(c=>({id:c.id,label:c.label,sounds:c.sounds.map(s=>({id:s.id,name:s.name,mimeType:s.mimeType,modifiedTime:s.modifiedTime,sourceKey:s.sourceKey}))}));
+      const count=clean.reduce((n,c)=>n+c.sounds.length,0),raw=JSON.stringify({version:1,at:Date.now(),source,categories:clean});
+      if(count<=4096&&raw.length<=512*1024)localStorage.setItem(CATALOG_KEY+source,raw);
+    }catch(_){}
+  }
+  function restoreCatalog(source,apiKey=""){
+    try{
+      const raw=localStorage.getItem(CATALOG_KEY+source);
+      if(!raw||raw.length>512*1024)return false;
+      const saved=JSON.parse(raw);
+      if(saved.version!==1||saved.source!==source||!Array.isArray(saved.categories)||saved.categories.length>512)return false;
+      let count=0;const ids=new Set(),isDrive=source.startsWith("drive:");
+      const valid=s=>typeof s==="string"&&s.length<=2048;
+      const restored=saved.categories.map(c=>{
+        if(!valid(c.id)||!valid(c.label)||!Array.isArray(c.sounds))throw Error("Invalid cached category");
+        return {id:c.id,label:c.label,sounds:c.sounds.map(s=>{
+          if(++count>4096||!valid(s.id)||!valid(s.name)||!valid(s.sourceKey)||!valid(s.modifiedTime)||ids.has(s.id))throw Error("Invalid cached sound");
+          if(isDrive?s.sourceKey!=="drive:"+s.id:!/^local:[a-f0-9]{64}$/.test(s.sourceKey))throw Error("Invalid cached source");
+          ids.add(s.id);return {...s,downloadUrl:isDrive&&apiKey?driveDownloadUrl(apiKey,s.id):""};
+        })};
+      });
+      if(!count)return false;
+      categories=restored;catalogGeneration++;catalogMode="cached";
+      indexSounds();activeCategoryId="__all";renderCategories();renderPads();
+      setStatus("Loaded cached catalog ("+count+" sounds). Check offline readiness; not all audio may be cached.",false);return true;
+    }catch(_){return false;}
+  }
+  async function checkOfflineAudio(){
+    const button=document.getElementById("sbCheckOffline"),output=document.getElementById("sbOfflineStatus");
+    if(!button||!output||offlineScanBusy)return;
+    const generation=catalogGeneration,sounds=[...soundById.values()];
+    offlineScanBusy=true;button.disabled=true;output.textContent="Verifying cached bytes and audio decoding (no downloads)…";
+    let ready=0,missing=0,invalid=0,checked=0;
+    try{
+      for(const sound of sounds.slice(0,512)){
+        if(generation!==catalogGeneration)throw Error("Catalog changed; run check again.");
+        try{
+          const key=await audioCacheKey(sound),rec=await idbGet(key);
+          if(!rec)missing++;
+          else{await ctx.decodeAudioData(await verifiedAudioBytes(rec,sound));ready++;}
+        }catch(_){invalid++;}
+        checked++;
+      }
+      if(generation!==catalogGeneration)throw Error("Catalog changed; run check again.");
+      output.textContent="Catalog: "+catalogMode+" • Verified playable cache: "+ready+"/"+sounds.length+" • Missing: "+missing+" • Invalid/unavailable: "+invalid+(checked<sounds.length?" • Scan limited to 512 sounds.":"")+". No downloads or deletions. App shell and physical audio output not certified.";
+    }catch(error){output.textContent=error.message;}
+    finally{offlineScanBusy=false;button.disabled=false;}
+  }
+  document.getElementById("sbCheckOffline")?.addEventListener("click",()=>void checkOfflineAudio());
+
   async function loadLocalManifest(){
     try{
       const r = await fetch("./soundboard_manifest.json", { cache: "no-cache" });
@@ -1708,17 +1742,23 @@ function setStatus(msg, isErr=false){
       const j = await r.json();
       if(!j || !Array.isArray(j.categories)) return false;
 
-      categories = j.categories.map((c, ci) => ({
+      const next = j.categories.map((c, ci) => ({
         id: `local_${ci}`,
         label: c.label || `Category ${ci+1}`,
         sounds: Array.isArray(c.sounds) ? c.sounds.map((s, si) => ({
           id: `local_${ci}_${si}`,
           name: s.name || `Sound ${si+1}`,
           mimeType: s.mimeType || "",
-          modifiedTime: "local",
+          modifiedTime: String(s.modifiedTime||"local"),
           downloadUrl: s.url,
         })) : []
       })).filter(c => c.sounds.length);
+      for(const sound of next.flatMap(c=>c.sounds)){
+        const url=new URL(sound.downloadUrl,location.href).href;
+        try{sound.sourceKey="local:"+await audioHash(new TextEncoder().encode(url));}catch(_){sound.sourceKey="local:unverified:"+url;}
+      }
+      categories=next;catalogGeneration++;catalogMode="online/local";
+      if(next.every(c=>c.sounds.every(s=>/^local:[a-f0-9]{64}$/.test(s.sourceKey))))saveCatalog("local");
 
       indexSounds();
 
@@ -1733,7 +1773,7 @@ function setStatus(msg, isErr=false){
       if(els.preload.checked){
         preloadAllVisible();
       }
-      return total > 0;
+      return true; // A successful empty manifest is authoritative, not an offline failure.
     }catch(_){
       return false;
     }
@@ -1817,6 +1857,7 @@ async function refreshFromDrive(){
     return;
   }
   setStatus("Loading sounds from Drive…", false);
+  const requested=++catalogGeneration;let incomplete=false;
   try{
     const rootChildren = await driveList(apiKey, folderId);
     const subfolders = rootChildren.filter(isFolder);
@@ -1832,7 +1873,8 @@ async function refreshFromDrive(){
           id: f.id,
           name: f.name,
           mimeType: f.mimeType,
-          modifiedTime: f.modifiedTime,
+          modifiedTime: String(f.modifiedTime||""),
+          sourceKey:"drive:"+f.id,
           downloadUrl: driveDownloadUrl(apiKey, f.id),
         }))
       });
@@ -1844,7 +1886,7 @@ async function refreshFromDrive(){
       try{
         files = await driveList(apiKey, sf.id);
       }catch(e){
-        console.warn("Subfolder list failed:", sf.name, e);
+        incomplete=true;console.warn("Subfolder list failed:", sf.name, e);
       }
       const aud = files.filter(f => !isFolder(f) && isAudio(f));
       if(!aud.length) continue;
@@ -1855,13 +1897,17 @@ async function refreshFromDrive(){
           id: f.id,
           name: f.name,
           mimeType: f.mimeType,
-          modifiedTime: f.modifiedTime,
+          modifiedTime: String(f.modifiedTime||""),
+          sourceKey:"drive:"+f.id,
           downloadUrl: driveDownloadUrl(apiKey, f.id),
         }))
       });
     }
 
-    categories = cats;
+    if(requested!==catalogGeneration||parseFolderId(els.folder.value)!==folderId)return;
+    if(incomplete&&restoreCatalog("drive:"+folderId,apiKey)){setStatus("Drive listing incomplete; retained cached catalog. Check offline readiness.",true);return;}
+    categories = cats;catalogMode=incomplete?"partial Drive":"online Drive";
+    if(!incomplete)saveCatalog("drive:"+folderId);
     indexSounds();
     activeCategoryId = "__all";
     setSearchQuery("");
@@ -1878,7 +1924,8 @@ async function refreshFromDrive(){
     }
   }catch(e){
     console.error(e);
-    setStatus("Could not load Drive folder. Check API key, sharing, and folder ID.", true);
+    if(requested!==catalogGeneration||parseFolderId(els.folder.value)!==folderId)return;
+    if(!restoreCatalog("drive:"+folderId,apiKey))setStatus("Could not load Drive folder. Check API key, sharing, and folder ID.", true);
   }
 }
 
@@ -1888,6 +1935,7 @@ els.refresh.addEventListener("click", refreshFromDrive);
 (async () => {
   let loadedLocalManifest = false;
   try{ loadedLocalManifest = await loadLocalManifest(); }catch(_){ }
+  if(!loadedLocalManifest)loadedLocalManifest=restoreCatalog("local");
   try{
     const hasKey = !!String(els.apiKey.value||"").trim();
     const hasFolder = !!String(els.folder.value||"").trim();
@@ -2391,7 +2439,7 @@ initEmbeds();
 
   // Tick timer display
 
-  OMJN.setRefreshGuard(()=>playing.size||pendingSoundPlays?"Wait for Soundboard playback or pending audio.":"");
+  OMJN.setRefreshGuard(()=>playing.size||pendingSoundPlays||offlineScanBusy?"Wait for Soundboard playback or pending audio.":"");
   setInterval(renderMeta, 250);
   renderMeta();
 

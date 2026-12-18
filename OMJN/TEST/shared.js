@@ -158,7 +158,8 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     try{
       const info={id:tabId,role:tabRole,at:now(),visible:!document.hidden,runtimeProtocol,
         loadedSource:getLoadedReleaseSource(),observedVersion:siteVersionBaseline,latestVersion:siteVersionLatest,
-        detail:diagnosticProvider?diagnosticProvider():null};
+        detail:null,clockWarning:!!getClockStatus().issue};
+      try{info.detail=diagnosticProvider?diagnosticProvider():null;}catch(_){info.providerError=true;}
       const raw=JSON.stringify(info);if(raw.length<=4096)localStorage.setItem(TAB_DIAGNOSTIC_PREFIX+tabId,raw);
     }catch(_){}
   }
@@ -167,6 +168,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     const result={available:true,partial:false,stale:0,tabs:[]};
     try{
       const stamp=now(),loaded=getLoadedReleaseSource(),count=localStorage.length;
+      if(getClockStatus().issue)result.partial=true;
       if(count>4096)result.partial=true;
       for(let i=0;i<Math.min(count,4096);i++){
         const key=localStorage.key(i);if(!key?.startsWith(TAB_DIAGNOSTIC_PREFIX))continue;
@@ -193,6 +195,7 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
     window.addEventListener("pagehide",()=>{diagnosticSuspended=true;try{localStorage.removeItem(TAB_DIAGNOSTIC_PREFIX+tabId);}catch(_){}});
     window.addEventListener("pageshow",()=>{diagnosticSuspended=false;writeTabDiagnostic();updateRefreshSafety();});
     window.addEventListener("omjn:site-version",()=>{writeTabDiagnostic();updateRefreshSafety();});
+    document.addEventListener("visibilitychange",writeTabDiagnostic);
   }
 
   function readDismissedSiteUpdateVersion(){
@@ -514,6 +517,60 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
   ];
 
   const now = () => Date.now();
+
+  // Wall-clock anchors remain canonical across tabs and ordinary reloads.
+  // The monotonic clock is only a local diagnostic, never persisted.
+  const CLOCK_DRIFT_LIMIT=2000, CLOCK_GAP_LIMIT=5000;
+  let clockSample=null, clockIssue=null, clockSequence=0, clockGap=null;
+  function sampleClock(reason="tick"){
+    const next={wall:now(),mono:performance.now()};
+    const previous=clockSample;clockSample=next;
+    if(!previous)return getClockStatus();
+    const wall=next.wall-previous.wall,mono=next.mono-previous.mono,drift=wall-mono;
+    if(!Number.isFinite(wall)||!Number.isFinite(mono))return getClockStatus();
+    if(mono<0||Math.abs(drift)>CLOCK_DRIFT_LIMIT){
+      clockIssue={id:++clockSequence,at:next.wall,reason,wallDelta:wall,monotonicDelta:mono,driftMs:drift};
+      reconcileState();writeTabDiagnostic();updateRefreshSafety();
+      window.dispatchEvent(new CustomEvent("omjn:clock-discontinuity",{detail:{...clockIssue}}));
+    }else if(Math.max(wall,mono)>CLOCK_GAP_LIMIT){
+      clockGap={at:next.wall,reason,elapsedMs:Math.max(wall,mono)};
+      reconcileState();writeTabDiagnostic();updateRefreshSafety();
+      window.dispatchEvent(new CustomEvent("omjn:clock-gap",{detail:{...clockGap}}));
+    }
+    return getClockStatus();
+  }
+  function getClockStatus(){return {issue:clockIssue?{...clockIssue}:null,gap:clockGap?{...clockGap}:null};}
+  function acknowledgeClockIssue(){clockIssue=null;return getClockStatus();}
+  function initClockMonitoring(){
+    sampleClock("init");
+    setInterval(()=>sampleClock(),1000);
+    const wake=reason=>{sampleClock(reason);reconcileState();writeTabDiagnostic();updateRefreshSafety();};
+    window.addEventListener("focus",()=>wake("focus"));
+    window.addEventListener("pageshow",()=>wake("pageshow"));
+    document.addEventListener("visibilitychange",()=>{if(!document.hidden)wake("visible");});
+  }
+  function timerAnchor(s){
+    if(!s?.timer?.running||!s.currentSlotId||!Number.isFinite(s.timer.startedAt))return null;
+    return JSON.stringify([s.stateLineage||null,s.currentSlotId,s.timer.startedAt,s.timer.elapsedMs||0]);
+  }
+  function captureHistorySnapshot(s,at=now()){
+    const snapshot=JSON.parse(JSON.stringify(s));
+    if(timerAnchor(snapshot))snapshot.historyTimerCapturedAt=at;
+    return JSON.stringify(snapshot);
+  }
+  function prepareHistoryTimer(next,current){
+    const captured=next.historyTimerCapturedAt;delete next.historyTimerCapturedAt;
+    if(!next.timer?.running)return next;
+    const anchor=timerAnchor(next);
+    if(anchor&&anchor===timerAnchor(current))return next;
+    // Returning to an earlier running segment must not charge the time
+    // spent away from it. Legacy entries use their last saved timestamp.
+    const started=next.timer.startedAt,at=Number.isFinite(captured)?captured:next.lastSavedAt;
+    if(!Number.isFinite(started)||!Number.isFinite(at)||at<started)throw Error("Historical running timer has no reliable capture time.");
+    next.timer.elapsedMs=Math.max(0,Number(next.timer.elapsedMs||0)+at-started);
+    next.timer.running=false;next.timer.startedAt=null;next.timer.pausedAt=now();next.phase="PAUSED";
+    return next;
+  }
 
   function uid(prefix="id"){
     return `${prefix}_${Math.random().toString(16).slice(2)}_${Date.now().toString(16)}`;
@@ -1677,7 +1734,7 @@ function houseBandActiveMembersByCategory(state){
     let elapsedMs = state.timer.elapsedMs || 0;
 
     if(state.timer.running && state.timer.startedAt){
-      elapsedMs += (now() - state.timer.startedAt);
+      elapsedMs += Math.max(0, now() - state.timer.startedAt);
     }
     if(elapsedMs < 0) elapsedMs = 0;
 
@@ -2458,6 +2515,7 @@ async function loadBitmapFromFile(f){
 
   initSiteUpdatePrompt();
   initTabDiagnostics();
+  initClockMonitoring();
 
 
   return {
@@ -2486,6 +2544,7 @@ async function loadBitmapFromFile(f){
     formatMMSS, sanitizeText, applyThemeToDocument,
     getSiteVersion, getLatestSiteVersion,
     getSiteUpdateStatus, checkForSiteUpdateNow, resetSiteUpdateDismissal, promptOpenTabsToRefresh,
-    getLoadedReleaseSource, getTabDiagnostics, setTabDiagnosticProvider, getRefreshSafety, setRefreshGuard
+    getLoadedReleaseSource, getTabDiagnostics, setTabDiagnosticProvider, getRefreshSafety, setRefreshGuard,
+    sampleClock, getClockStatus, acknowledgeClockIssue, timerAnchor, captureHistorySnapshot, prepareHistoryTimer
   };
 })();

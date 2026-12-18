@@ -545,7 +545,7 @@ setBgColor: document.getElementById("setBgColor"),
     }
   }
   function pushUndoSnapshot(){
-    undoStack.push(JSON.stringify(state));
+    undoStack.push(OMJN.captureHistorySnapshot(state));
     if(undoStack.length > HISTORY_LIMIT) undoStack = undoStack.slice(-HISTORY_LIMIT);
     redoStack = [];
   }
@@ -718,7 +718,8 @@ setBgColor: document.getElementById("setBgColor"),
       if(historyRestorePending !== restore || !OMJN.isOperatorSession(session) || OMJN.getCommittedRevision() !== revision || stack[stack.length-1] !== nextJson){
         return false; // A later edit or ownership change invalidates this restore.
       }
-      const previousJson = JSON.stringify(state);
+      OMJN.prepareHistoryTimer(next,state);
+      const previousJson = OMJN.captureHistorySnapshot(state);
       isApplyingHistory = true;
       return setState(next, { afterCommit:() => {
         hideQueueUndoNotice();
@@ -2396,8 +2397,7 @@ function clamp(n, min, max){ return Math.max(min, Math.min(max, n)); }
       if(!cur) return;
       if(isUntimedTimerSlot(cur)) return;
 
-      const liveElapsedMs = Number(s.timer.elapsedMs || 0)
-        + ((s.timer.running && s.timer.startedAt) ? Math.max(0, Date.now() - s.timer.startedAt) : 0);
+      const liveElapsedMs = OMJN.computeTimer(s).elapsedMs;
       const baseMs = (s.timer.baseDurationMs ?? getSlotEffectiveScheduledDurationMs(s, cur));
       let next = baseMs + deltaMs;
       if(next < minDurationMs) next = minDurationMs;
@@ -6236,6 +6236,42 @@ function renderKPIs(nowMs = Date.now()){
     }, 7000);
   }
 
+  let lastClockTimerSample=null, clockRecovery=null;
+  function recordClockTimerSample(){
+    const status=OMJN.sampleClock("operator-tick");
+    if(status.issue)return;
+    const anchor=OMJN.timerAnchor(state);
+    lastClockTimerSample=anchor&&OMJN.hasOperatorOwnership()?{anchor,session:OMJN.getOperatorSession(),elapsed:OMJN.computeTimer(state).elapsedMs}:null;
+  }
+  window.addEventListener("omjn:clock-discontinuity",event=>{
+    const sample=lastClockTimerSample;
+    clockRecovery=sample&&sample.anchor===OMJN.timerAnchor(state)&&OMJN.isOperatorSession(sample.session)?{...sample,issue:event.detail.id}:null;
+    renderStatusBanner();renderClockDiagnostics();
+  });
+  function canRecoverClock(){
+    return !!(clockRecovery&&OMJN.getClockStatus().issue?.id===clockRecovery.issue&&OMJN.isOperatorSession(clockRecovery.session)&&OMJN.timerAnchor(state)===clockRecovery.anchor);
+  }
+  function renderClockDiagnostics(){
+    const node=document.getElementById("clockDiagnosticsStatus"),recover=document.getElementById("btnClockPauseRecover"),ack=document.getElementById("btnClockAcknowledge");
+    if(!node)return;
+    const {issue,gap}=OMJN.getClockStatus();
+    const lines=[issue?"Clock discontinuity or sleep detected: wall/monotonic difference "+Math.round(issue.driftMs)+" ms. Verify the live timer.":"No unacknowledged clock discontinuity in this window."];
+    if(gap)lines.push("Last long scheduling gap: "+Math.round(gap.elapsedMs/1000)+" s; canonical state reconciled.");
+    if(canRecoverClock())lines.push("Last observed pre-discontinuity elapsed: "+OMJN.formatMMSS(clockRecovery.elapsed)+". Recovery pauses at that value.");
+    lines.push("No automatic timer rewrite. Ordinary reload/handoff retains wall-clock elapsed; historical running segments restore paused.");
+    node.textContent=lines.join("\n");
+    if(recover)recover.disabled=!canRecoverClock();
+    if(ack)ack.disabled=!issue;
+  }
+  function recoverClockTimer(){
+    if(!canRecoverClock())return;
+    const sample=clockRecovery;
+    if(!confirm("Pause at last observed elapsed time "+OMJN.formatMMSS(sample.elapsed)+"? This excludes uncertain time since that observation."))return;
+    if(!canRecoverClock()||clockRecovery!==sample)return;
+    const next=cloneState(state);
+    next.timer.elapsedMs=sample.elapsed;next.timer.running=false;next.timer.startedAt=null;next.timer.pausedAt=Date.now();next.phase="PAUSED";
+    if(setState(next,{recordHistory:false})){OMJN.acknowledgeClockIssue();clockRecovery=null;recordClockTimerSample();renderStatusBanner();renderClockDiagnostics();}
+  }
   function renderWindowDiagnostics(){
     const el=document.getElementById("windowDiagnosticsStatus");if(!el)return;
     const scan=OMJN.getTabDiagnostics(),viewers=scan.tabs.filter(t=>t.role==="viewer");
@@ -6290,6 +6326,7 @@ function renderKPIs(nowMs = Date.now()){
 
     els.statusBanner.innerHTML = "";
     els.statusBanner.appendChild(mk(`Phase: ${phaseLabel}`, phaseDot));
+    if(OMJN.getClockStatus().issue)els.statusBanner.appendChild(mk("CLOCK WARNING — verify timer in Advanced settings","warn"));
     els.statusBanner.appendChild(mk(`Viewer: ${viewerOk ? "Connected" : "Not detected"}`, viewerOk ? "good" : "bad"));
     const persistence = OMJN.getPersistenceStatus();
     els.statusBanner.appendChild(mk(persistence.save === "failed" ? "SAVE FAILED — changes not persisted" : savedText, persistence.save === "failed" ? "bad" : ""));
@@ -6738,6 +6775,7 @@ function renderKPIs(nowMs = Date.now()){
     if(uiTickHandle) return;
     uiTickHandle = setInterval(() => {
       try{
+        recordClockTimerSample();
         const tickNow = Date.now();
         const lastCallNow = getLastCallNowMs();
         if(maybeResetLastCallNightBoundary(lastCallNow)) return;
@@ -8090,7 +8128,7 @@ function start(){
   function pause(){
     updateState(s => {
       if(!s.timer.running) return;
-      s.timer.elapsedMs = (s.timer.elapsedMs || 0) + (Date.now() - (s.timer.startedAt || Date.now()));
+      s.timer.elapsedMs = OMJN.computeTimer(s).elapsedMs;
       s.timer.running = false;
       s.timer.startedAt = null;
       s.phase = "PAUSED";
@@ -8973,11 +9011,14 @@ els.showTitle.addEventListener("input", () => {
   window.addEventListener("pageshow", event => { if(event.persisted) void acquireControl(); });
   loadHistory();
   bind();
-  OMJN.setRefreshGuard(()=>archiveBusy||historyRestorePending?"Wait for archive or history operation.":document.body.classList.contains("modalOpen")||document.querySelector(".queueItem.isEditing")?"Close settings or finish editing before refreshing.":"");
+  document.getElementById("btnClockPauseRecover")?.addEventListener("click",recoverClockTimer);
+  document.getElementById("btnClockAcknowledge")?.addEventListener("click",()=>{OMJN.acknowledgeClockIssue();clockRecovery=null;recordClockTimerSample();renderStatusBanner();renderClockDiagnostics();});
+  OMJN.setRefreshGuard(()=>archiveBusy||historyRestorePending?"Wait for archive or history operation.":document.body.classList.contains("modalOpen")||editingId?"Close settings or finish editing before refreshing.":"");
   render();
   renderOwnership();
   renderWindowDiagnostics();
-  setInterval(()=>{renderStatusBanner();renderWindowDiagnostics();},1000);
+  recordClockTimerSample();renderClockDiagnostics();
+  setInterval(()=>{renderStatusBanner();renderWindowDiagnostics();renderClockDiagnostics();},1000);
 })().catch(error => {
   OMJN.releaseOperatorOwnership();
   console.error("Operator initialization failed:", error);

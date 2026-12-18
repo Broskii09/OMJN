@@ -105,3 +105,33 @@ test.describe("OMJN TEST timer overtime", () => {
     expect(pageErrors).toEqual([]);
   });
 });
+
+
+test.describe("OMJN Phase 3F clock and timer recovery",()=>{
+  test("clock jump warns without publishing; explicit recovery pauses at prior observed elapsed",async({page})=>{
+    const {addPerformerFromFirstOpenSlot,startNextPerformer,openOperatorAdvancedSettings}=require("./omjn-test-helpers");
+    await page.goto("operator.html");await addPerformerFromFirstOpenSlot(page,"Clock recovery");await startNextPerformer(page);
+    await page.waitForTimeout(600);
+    const before=await page.evaluate(()=>{const s=OMJN.loadState();return {revision:s.stateRevision,elapsed:OMJN.computeTimer(s).elapsedMs};});
+    await page.evaluate(()=>{const original=Date.now.bind(Date);Date.now=()=>original()+60000;OMJN.sampleClock("test-jump");});
+    await expect(page.locator("#statusBanner")).toContainText("CLOCK WARNING");
+    expect(await page.evaluate(()=>OMJN.loadState().stateRevision)).toBe(before.revision);
+    await openOperatorAdvancedSettings(page);await expect(page.locator("#btnClockPauseRecover")).toBeEnabled();
+    page.once("dialog",d=>d.accept());await page.locator("#btnClockPauseRecover").click();
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().phase)).toBe("PAUSED");
+    const elapsed=await page.evaluate(()=>OMJN.computeTimer(OMJN.loadState()).elapsedMs);
+    expect(elapsed).toBeGreaterThanOrEqual(0);expect(elapsed).toBeLessThan(before.elapsed+2000);
+    expect(await page.evaluate(()=>OMJN.getClockStatus().issue)).toBeNull();
+  });
+  test("historical running segment restores paused at capture while same running anchor is preserved",async({page})=>{
+    await page.goto("operator.html");
+    const result=await page.evaluate(()=>{
+      const s=OMJN.defaultState();s.currentSlotId="fixture";s.phase="LIVE";s.timer.running=true;s.timer.startedAt=10000;s.timer.elapsedMs=2000;
+      const snap=JSON.parse(OMJN.captureHistorySnapshot(s,13000));
+      const same=OMJN.prepareHistoryTimer(JSON.parse(JSON.stringify(snap)),s);
+      const other=OMJN.prepareHistoryTimer(snap,OMJN.defaultState());
+      return {same:same.timer.running,paused:other.phase,elapsed:other.timer.elapsedMs,captureRemoved:!("historyTimerCapturedAt" in other)};
+    });
+    expect(result).toEqual({same:true,paused:"PAUSED",elapsed:5000,captureRemoved:true});
+  });
+});

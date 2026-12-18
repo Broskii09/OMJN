@@ -150,3 +150,21 @@ test.describe("OMJN Phase 3F window diagnostics and safe refresh",()=>{
     expect(await viewer.evaluate(()=>OMJN.getTabDiagnostics().tabs.find(t=>t.role==="viewer").id)).toBe(prior);
   });
 });
+
+
+test("window focus reconciles a missed canonical revision and refreshes diagnostics",async({page,context})=>{
+  await page.goto("operator.html");const viewer=await context.newPage();
+  await viewer.addInitScript(()=>{window.BroadcastChannel=class {postMessage(){} close(){} };});
+  await viewer.goto("viewer.html");
+  const oldRevision=await viewer.evaluate(()=>OMJN.getSyncStatus().revision);
+  await viewer.evaluate(()=>{
+    // Simulate a suspended listener: no mutation of the canonical snapshot.
+    const stop=e=>e.stopImmediatePropagation();
+    window.addEventListener("storage",stop,true);
+    window.__resumeStorage=()=>window.removeEventListener("storage",stop,true);
+  });
+  const revision=await page.evaluate(()=>{const s=OMJN.loadState();s.showTitle="Resume reconciliation";if(!OMJN.publish(s))throw Error("publish");return s.stateRevision;});
+  expect(await viewer.evaluate(()=>OMJN.getSyncStatus().revision)).toBe(oldRevision);
+  await viewer.evaluate(()=>{window.__resumeStorage();window.dispatchEvent(new Event("focus"));});
+  await expect.poll(()=>page.evaluate(()=>OMJN.getTabDiagnostics().tabs.find(t=>t.role==="viewer")?.detail?.renderedRevision)).toBe(revision);
+});
