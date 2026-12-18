@@ -687,7 +687,9 @@ function setStatus(msg, isErr=false){
     }
   }
 
+  let playbackGeneration=0;
   function stopAll(fadeMs = stopFadeMs){
+    playbackGeneration++;
     const f = Math.max(0, Number(fadeMs || 0));
     if(f <= 0){
       const activeIds = [...playing.keys()];
@@ -777,14 +779,29 @@ function setStatus(msg, isErr=false){
     return t; // fallback
   }
 
-  async function driveList(apiKey, parentId){
-    const q = encodeURIComponent(`'${parentId}' in parents and trashed=false`);
-    const fields = encodeURIComponent("files(id,name,mimeType,modifiedTime,size)");
-    const url = `https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&orderBy=name&pageSize=1000&key=${encodeURIComponent(apiKey)}`;
-    const r = await fetch(url);
-    if(!r.ok) throw new Error(`Drive list failed (${r.status})`);
-    const j = await r.json();
-    return Array.isArray(j.files) ? j.files : [];
+  // Bound scans and reject incomplete inventories rather than treating them as authoritative.
+  const DRIVE_ENTRY_LIMIT=10000,DRIVE_PAGE_LIMIT=100;
+  async function driveList(apiKey,parentId,signal,budget){
+    const q=encodeURIComponent(`'${parentId}' in parents and trashed=false`);
+    const fields=encodeURIComponent("nextPageToken,incompleteSearch,files(id,name,mimeType,modifiedTime,size)");
+    const base=`https://www.googleapis.com/drive/v3/files?q=${q}&fields=${fields}&orderBy=name&pageSize=1000&key=${encodeURIComponent(apiKey)}`;
+    const files=new Map(),tokens=new Set();
+    let token="";
+    for(let page=0;page<DRIVE_PAGE_LIMIT;page++){
+      const r=await fetch(base+(token?"&pageToken="+encodeURIComponent(token):""),{signal});
+      if(!r.ok)throw Error(`Drive list failed (${r.status})`);
+      const j=await r.json();
+      if(!Array.isArray(j.files)||j.incompleteSearch)throw Error("Drive listing incomplete.");
+      for(const f of j.files){
+        if(++budget.entries>DRIVE_ENTRY_LIMIT)throw Error("Drive listing exceeds safe entry limit.");
+        if(!f||typeof f.id!=="string"||!f.id)throw Error("Invalid Drive file identity.");
+        files.set(f.id,f);
+      }
+      if(!j.nextPageToken)return [...files.values()];
+      if(typeof j.nextPageToken!=="string"||tokens.has(j.nextPageToken))throw Error("Invalid or repeated Drive page token.");
+      token=j.nextPageToken;tokens.add(token);
+    }
+    throw Error("Drive listing exceeds safe page limit.");
   }
 
   function isFolder(f){
@@ -1429,30 +1446,33 @@ function setStatus(msg, isErr=false){
     soundCache.set(sound.id,entry);updateLoadLabel(sound.id);
     entry.promise=(async()=>{
       try{
-        let key=null,blob=null,buf=null;
+        let key=null,blob=null,buf=null,verifiedRecord=false;
         try{key=await audioCacheKey(sound);}catch(_){}
         if(key){
           try{
             const rec=await idbGet(key);
-            if(rec)buf=await ctx.decodeAudioData(await verifiedAudioBytes(rec,sound));
+            if(rec){verifiedRecord=true;buf=await ctx.decodeAudioData(await verifiedAudioBytes(rec,sound));}
           }catch(_){/* Retain original bytes until validated replacement exists. */}
         }
-        if(!buf&&String(sound.sourceKey||"").startsWith("drive:")){
-          try{
-            const old=await idbGet(sound.id);
-            if(old?.modifiedTime===sound.modifiedTime&&old.blob instanceof Blob&&old.blob.size&&old.blob.size<=AUDIO_CACHE_LIMIT){
-              blob=old.blob;buf=await ctx.decodeAudioData(await blob.arrayBuffer());
-            }
-          }catch(_){blob=null;}
-        }
         if(!buf){
-          if(!sound.downloadUrl)throw Error("No verified cached audio; reconnect and refresh the catalog.");
-          const response=await fetch(sound.downloadUrl);
-          if(!response.ok)throw Error("Download failed ("+response.status+").");
-          if(Number(response.headers.get("content-length")||0)>AUDIO_CACHE_LIMIT)throw Error("Audio file exceeds cache size limit.");
-          blob=await response.blob();
-          if(!blob.size||blob.size>AUDIO_CACHE_LIMIT)throw Error("Audio file size invalid.");
-          buf=await ctx.decodeAudioData(await blob.arrayBuffer());
+          try{
+            if(!sound.downloadUrl)throw Error("No verified cached audio; reconnect and refresh the catalog.");
+            const response=await fetch(sound.downloadUrl);
+            if(!response.ok)throw Error("Download failed ("+response.status+").");
+            if(Number(response.headers.get("content-length")||0)>AUDIO_CACHE_LIMIT)throw Error("Audio file exceeds cache size limit.");
+            blob=await response.blob();
+            if(!blob.size||blob.size>AUDIO_CACHE_LIMIT)throw Error("Audio file size invalid.");
+            buf=await ctx.decodeAudioData(await blob.arrayBuffer());
+          }catch(error){
+            blob=null;
+            // Legacy bytes are compatibility fallback only, never a verified record.
+            // Do not bypass a failed integrity check on an existing scoped record.
+            if(verifiedRecord||!key||!sound.modifiedTime||!String(sound.sourceKey||"").startsWith("drive:"))throw error;
+            const old=await idbGet(sound.id);
+            if(old?.modifiedTime!==sound.modifiedTime||!(old.blob instanceof Blob)||!old.blob.size||old.blob.size>AUDIO_CACHE_LIMIT)throw error;
+            buf=await ctx.decodeAudioData(await old.blob.arrayBuffer());
+            entry.legacy=true;
+          }
         }
         if(blob&&key){
           try{await idbPut({id:key,identity,modifiedTime:sound.modifiedTime,blob,sha256:await audioHash(await blob.arrayBuffer())});}
@@ -1470,11 +1490,12 @@ function setStatus(msg, isErr=false){
   let pendingSoundPlays=0;
   async function playSound(sound){
     pendingSoundPlays++;
-    try{return await playSoundInternal(sound);}finally{pendingSoundPlays--;}
+    try{return await playSoundInternal(sound,playbackGeneration);}finally{pendingSoundPlays--;}
   }
-  async function playSoundInternal(sound){
+  async function playSoundInternal(sound,generation){
     if(!audioEnabled || ctx.state !== "running"){
       const ready = await ensureAudioReady();
+      if(generation!==playbackGeneration)return;
       if(!ready){
         setStatus("Audio is blocked. Click Enable Audio, then try the pad again.", true);
         return;
@@ -1499,6 +1520,7 @@ function setStatus(msg, isErr=false){
       }
 
       const buffer = await ensureDecoded(sound);
+      if(generation!==playbackGeneration)return;
       if(soundIdentity(soundById.get(sound.id)||{})!==soundIdentity(sound))throw Error("Sound changed during loading; choose the current pad again.");
       const src = ctx.createBufferSource();
       src.buffer = buffer;
@@ -1534,8 +1556,9 @@ function setStatus(msg, isErr=false){
       // Successful play => update Recents + Learning score
       recordRecent(sound.id);
       bumpUsage(sound.id);
-      setStatus(`Playing "${sound.name}".`, false);
+      setStatus(`Playing "${sound.name}".`+(soundCache.get(sound.id)?.legacy?" Legacy unverified audio fallback.":""), false);
     }catch(e){
+      if(generation!==playbackGeneration)return;
       console.error(e);
       const msg = e?.message ? ` ${e.message}` : "";
       setStatus(`Could not play "${sound.name}".${msg}`, true);
@@ -1902,6 +1925,7 @@ const cfg = loadCfg();
   els.preload.addEventListener("change", saveCfg);
 
 // ---- Refresh sounds ----
+let driveRefreshController=null,activeDriveFolder="";
 async function refreshFromDrive(){
   saveCfg();
   const apiKey = String(els.apiKey.value||"").trim();
@@ -1915,12 +1939,17 @@ async function refreshFromDrive(){
     return;
   }
   setStatus("Loading sounds from Drive…", false);
+  driveRefreshController?.abort();
+  const controller=new AbortController();driveRefreshController=controller;
+  const budget={entries:0},seenSounds=new Set();
+  const uniqueAudio=f=>{if(isFolder(f)||!isAudio(f)||seenSounds.has(f.id))return false;seenSounds.add(f.id);return true;};
   const requested=++catalogGeneration;let incomplete=false;
   try{
-    const rootChildren = await driveList(apiKey, folderId);
+    const rootChildren = await driveList(apiKey, folderId,controller.signal,budget);
     const subfolders = rootChildren.filter(isFolder);
+    if(subfolders.length>512)throw Error("Drive folder count exceeds safe limit.");
 
-    const rootSounds = rootChildren.filter(f => !isFolder(f) && isAudio(f));
+    const rootSounds = rootChildren.filter(uniqueAudio);
     const cats = [];
 
     if(rootSounds.length){
@@ -1942,11 +1971,13 @@ async function refreshFromDrive(){
     for(const sf of subfolders){
       let files = [];
       try{
-        files = await driveList(apiKey, sf.id);
+        if(controller.signal.aborted)return;
+        files = await driveList(apiKey, sf.id,controller.signal,budget);
       }catch(e){
+        if(controller.signal.aborted)return;
         incomplete=true;console.warn("Subfolder list failed:", sf.name, e);
       }
-      const aud = files.filter(f => !isFolder(f) && isAudio(f));
+      const aud = files.filter(uniqueAudio);
       if(!aud.length) continue;
       cats.push({
         id: sf.id,
@@ -1963,8 +1994,11 @@ async function refreshFromDrive(){
     }
 
     if(requested!==catalogGeneration||parseFolderId(els.folder.value)!==folderId)return;
-    if(incomplete&&restoreCatalog("drive:"+folderId,apiKey)){setStatus("Drive listing incomplete; retained cached catalog. Check offline readiness.",true);return;}
-    categories = cats;catalogMode=incomplete?"partial Drive":"online Drive";
+    if(incomplete){
+      if(catalogMode==="online Drive"&&activeDriveFolder===folderId){setStatus("Drive listing incomplete; retained current catalog.",true);return;}
+      if(restoreCatalog("drive:"+folderId,apiKey)){setStatus("Drive listing incomplete; retained cached catalog. Check offline readiness.",true);return;}
+    }
+    categories = cats;catalogMode=incomplete?"partial Drive":"online Drive";activeDriveFolder=folderId;
     if(!incomplete)saveCatalog("drive:"+folderId);
     indexSounds();
     activeCategoryId = "__all";
@@ -1974,17 +2008,18 @@ async function refreshFromDrive(){
     renderPads();
 
     const total = categories.reduce((n,c) => n + c.sounds.length, 0);
-    setStatus(`Loaded ${total} sound(s) across ${categories.length} category(ies).`, false);
+    setStatus(`${incomplete?"Partial Drive listing: ":""}Loaded ${total} sound(s) across ${categories.length} category(ies).`, incomplete);
 
     // Optional preload
-    if(els.preload.checked){
+    if(!incomplete&&els.preload.checked){
       preloadAllVisible();
     }
   }catch(e){
     console.error(e);
     if(requested!==catalogGeneration||parseFolderId(els.folder.value)!==folderId)return;
-    if(!restoreCatalog("drive:"+folderId,apiKey))setStatus("Could not load Drive folder. Check API key, sharing, and folder ID.", true);
-  }
+    if(catalogMode==="online Drive"&&activeDriveFolder===folderId)setStatus("Drive refresh failed; retained current catalog.",true);
+    else if(!restoreCatalog("drive:"+folderId,apiKey))setStatus("Could not load Drive folder. Check API key, sharing, and folder ID. "+String(e?.message||""), true);
+  }finally{if(driveRefreshController===controller)driveRefreshController=null;}
 }
 
 els.refresh.addEventListener("click", refreshFromDrive);
