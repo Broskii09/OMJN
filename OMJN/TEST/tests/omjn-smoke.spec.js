@@ -2331,4 +2331,52 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     }finally{release();}
   });
 
+  test("local positional bindings remain reserved after reordering and legacy ambiguity survives reload",async({page})=>{
+    let reversed=false;
+    await page.addInitScript(()=>{
+      const p="omjn.test.soundboard.";
+      if(localStorage.getItem(p+"pins.v1")===null){
+        localStorage.setItem(p+"pins.v1",JSON.stringify({"1":"local_0_0"}));
+        localStorage.setItem(p+"hotkeyMode.v1","manual");
+        localStorage.setItem(p+"driveCfg.v1",JSON.stringify({preload:false}));
+      }
+    });
+    const alpha={name:"Alpha",url:"./qa-alpha.wav"},beta={name:"Beta",url:"./qa-beta.wav"};
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"Local",sounds:reversed?[beta,alpha]:[alpha,beta]}]}}));
+    await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("Alpha");
+    await expect(page.locator(".sbHotkey")).toHaveCount(0);
+    await page.reload();await expect(page.locator("#sbPads")).toContainText("Alpha");
+    await expect(page.locator(".sbHotkey")).toHaveCount(0);
+    await settings(page);await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys: 1");
+    await page.locator("#sbSettingsClose").click();
+    const a=page.locator(".sbPadWrap").filter({hasText:"Alpha"});
+    await a.locator(".sbPinSelect").selectOption("1");
+    await expect(a.locator(".sbHotkey")).toHaveText("1");
+    reversed=true;await page.reload();await expect(page.locator("#sbPads")).toContainText("Beta");
+    await expect(page.locator(".sbHotkey")).toHaveCount(0);
+    await settings(page);await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys: 1");
+    const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem(OMJN.scopedKey("soundboard.pins.v1"))));
+    expect(saved["1"]).toBe("local_0_0");
+  });
+  test("incomplete Drive subfolder listing does not rewrite frozen assignment snapshot or absent preferences",async({page})=>{
+    await page.addInitScript(()=>{
+      const p="omjn.test.soundboard.";
+      localStorage.setItem(p+"hotkeysSnapshot.v1",JSON.stringify({"2":"qa-frozen"}));
+      localStorage.setItem(p+"freezeHotkeys.v1","1");
+      localStorage.setItem(p+"favs.v1",JSON.stringify(["qa-frozen"]));
+      localStorage.setItem(p+"driveCfg.v1",JSON.stringify({apiKey:"qa-test-key",folder:"qa-test-folder",preload:false}));
+    });
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files?*",r=>{
+      const query=new URL(r.request().url()).searchParams.get("q");
+      return query.includes("'qa-subfolder'")?r.fulfill({status:403,body:"denied"}):r.fulfill({json:{files:[{id:"qa-subfolder",name:"Denied folder",mimeType:"application/vnd.google-apps.folder"},{id:"qa-other",name:"Other.wav",mimeType:"audio/wav",modifiedTime:"v1"}]}});
+    });
+    await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("Other");
+    await expect(page.locator(".sbHotkey")).toHaveCount(0);
+    await settings(page);await expect(page.locator("#sbStatus")).toContainText("Partial Drive listing");
+    await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys: 2");
+    const saved=await page.evaluate(()=>["hotkeysSnapshot.v1","favs.v1","catalog.v1.drive:qa-test-folder"].map(k=>localStorage.getItem(OMJN.scopedKey("soundboard."+k))));
+    expect(JSON.parse(saved[0])).toEqual({"2":"qa-frozen"});expect(JSON.parse(saved[1])).toEqual(["qa-frozen"]);expect(saved[2]).toBeNull();
+  });
+
 });

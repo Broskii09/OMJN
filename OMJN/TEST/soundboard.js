@@ -978,13 +978,21 @@ function setStatus(msg, isErr=false){
     }
   }
 
+  const UNKNOWN_LOCAL_BINDING="unverified-local";
+  function fixedSourceFor(sound){
+    if(!sound)return UNKNOWN_LOCAL_BINDING;
+    const key=String(sound.sourceKey||"");
+    // Never persist a URL, API key, or an unverified local identity.
+    return /^local:[a-f0-9]{64}$/.test(key)||key==="drive:"+sound.id?key:UNKNOWN_LOCAL_BINDING;
+  }
   function bindingAvailable(kind,key,id){
     const sound=soundById.get(id);
     if(!sound)return false;
     const source=fixedSources[kind][key];
-    // Drive IDs are stable; local IDs are positional and require source provenance.
-    if(source)return source===sound.sourceKey;
-    return !String(sound.sourceKey||"").startsWith("local:");
+    if(source)return source!==UNKNOWN_LOCAL_BINDING&&source===fixedSourceFor(sound);
+    // Legacy Drive IDs are stable. Legacy local IDs encode array positions,
+    // so even a previously cached catalog cannot prove which file was pinned.
+    return !/^local_\d+_\d+$/.test(id)&&fixedSourceFor(sound)==="drive:"+id;
   }
   function getPinnedKeyForSound(soundId){
     for(const k of HOTKEY_KEYS){
@@ -992,26 +1000,14 @@ function setStatus(msg, isErr=false){
     }
     return "";
   }
-  function rememberLegacyLocalBindings(){
-    // Recover provenance only from the previous persisted catalog, before replacing it.
-    // A positional local ID with no provenance remains reserved until explicit repinning.
-    try{
-      const raw=localStorage.getItem(CATALOG_KEY+"local");
-      if(!raw||raw.length>512*1024)return;
-      const saved=JSON.parse(raw);
-      if(saved.version!==1||saved.source!=="local"||!Array.isArray(saved.categories))return;
-      const sources=new Map(),duplicates=new Set();
-      for(const c of saved.categories)for(const sound of c.sounds||[]){
-        if(sources.has(sound.id))duplicates.add(sound.id);
-        if(/^local:[a-f0-9]{64}$/.test(sound.sourceKey||""))sources.set(sound.id,sound.sourceKey);
+  function reserveLegacyLocalBindings(){
+    let changed=false;
+    for(const [kind,map] of [["pins",pinned],["snapshot",snapshot]])for(const key of HOTKEY_KEYS){
+      if(!fixedSources[kind][key]&&/^local_\d+_\d+$/.test(map[key]||"")){
+        fixedSources[kind][key]=UNKNOWN_LOCAL_BINDING;changed=true;
       }
-      let changed=false;
-      for(const [kind,map] of [["pins",pinned],["snapshot",snapshot]])for(const key of HOTKEY_KEYS){
-        const id=map[key],source=sources.get(id);
-        if(!fixedSources[kind][key]&&source&&!duplicates.has(id)){fixedSources[kind][key]=source;changed=true;}
-      }
-      if(changed)saveJson(BINDING_KEY,fixedSources);
-    }catch(_){}
+    }
+    if(changed)saveJson(BINDING_KEY,fixedSources);
   }
   function setPinnedKey(slotKey, soundId){
     if(!HOTKEY_KEYS.includes(slotKey))return false;
@@ -1025,10 +1021,12 @@ function setStatus(msg, isErr=false){
       }
       const sound=soundById.get(soundId);
       if(!sound)return false;
+      const source=fixedSourceFor(sound);
+      if(source===UNKNOWN_LOCAL_BINDING){const message="Cannot pin a sound with an unverified local source.";setStatus(message,true);if(els.resultMeta)els.resultMeta.textContent=message;return false;}
       for(const k of HOTKEY_KEYS){
         if(pinned[k]===soundId){delete pinned[k];delete fixedSources.pins[k];}
       }
-      pinned[slotKey]=soundId;fixedSources.pins[slotKey]=sound.sourceKey||"drive:"+soundId;
+      pinned[slotKey]=soundId;fixedSources.pins[slotKey]=source;
     }else{
       delete pinned[slotKey];delete fixedSources.pins[slotKey];
     }
@@ -1058,7 +1056,7 @@ function setStatus(msg, isErr=false){
         continue; // Frozen empty or unavailable slots never receive a fallback.
       }
       if(!learned||!catalogCanLearn)continue;
-      const id=ranked.find(id=>!used.has(id));
+      const id=ranked.find(id=>!used.has(id)&&fixedSourceFor(soundById.get(id))!==UNKNOWN_LOCAL_BINDING);
       if(id){out[key]=id;used.add(id);}
     }
     hotkeyAssign=out;reservedHotkeys=reserved;hotkeyBySound=Object.create(null);
@@ -1066,7 +1064,7 @@ function setStatus(msg, isErr=false){
     if(capture){
       // Do not destroy an unavailable manual pin or its provenance.
       snapshot={...out};fixedSources.snapshot={};snapshotKnown=true;
-      for(const [key,id] of Object.entries(out))fixedSources.snapshot[key]=soundById.get(id)?.sourceKey||"drive:"+id;
+      for(const [key,id] of Object.entries(out))fixedSources.snapshot[key]=fixedSourceFor(soundById.get(id));
       saveJson(SNAPSHOT_KEY,snapshot);saveJson(BINDING_KEY,fixedSources);
     }
     const notice=document.getElementById("sbHotkeyStatus");
@@ -1172,6 +1170,7 @@ function setStatus(msg, isErr=false){
 
   function indexSounds({partial=false,authoritative=!partial}={}){
     catalogCanLearn=authoritative;
+    reserveLegacyLocalBindings();
     soundById = new Map();padPage=0;padViewKey="";
     for(const c of categories){
       for(const s of c.sounds){
@@ -1914,7 +1913,7 @@ function setStatus(msg, isErr=false){
           ids.add(s.id);return {...s,downloadUrl:isDrive&&apiKey?driveDownloadUrl(apiKey,s.id):""};
         })};
       });
-      rememberLegacyLocalBindings();
+      reserveLegacyLocalBindings();
       categories=restored;catalogGeneration++;catalogMode="cached";activeDriveFolder=isDrive?source.slice(6):"";
       indexSounds({authoritative:false});activeCategoryId="__all";renderCategories();renderPads();
       setStatus("Loaded cached catalog ("+count+" sounds). Check offline readiness; not all audio may be cached.",false);return true;
@@ -2012,7 +2011,7 @@ function setStatus(msg, isErr=false){
         try{sound.sourceKey="local:"+await audioHash(new TextEncoder().encode(url));}catch(_){sound.sourceKey="local:unverified:"+url;}
       }
       if(requested!==catalogGeneration)return false;
-      rememberLegacyLocalBindings();
+      reserveLegacyLocalBindings();
       categories=next;catalogGeneration++;catalogMode="online/local";activeDriveFolder="";
       if(next.every(c=>c.sounds.every(s=>/^local:[a-f0-9]{64}$/.test(s.sourceKey))))saveCatalog("local");
 
@@ -2113,7 +2112,8 @@ const cfg = loadCfg();
       cancelPendingSound(sound.id);
       if(entry?.loading&&soundCache.get(sound.id)===entry)cancelDecodeEntry(sound.id,entry);
     }
-    if(activeDriveFolder){catalogMode="cached";catalogCanLearn=false;computeHotkeys();}
+    if(activeDriveFolder)catalogMode="cached";
+    catalogCanLearn=false;computeHotkeys();
     setStatus("Drive configuration changed; refresh to use the new credentials. Existing cached audio is retained.",false);
   }
   for(const field of [els.apiKey,els.folder]){
