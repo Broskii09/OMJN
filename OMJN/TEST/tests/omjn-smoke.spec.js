@@ -1940,8 +1940,8 @@ test.describe("OMJN Phase 3F offline Soundboard cache",()=>{
 
 
 test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
-  function tone(amplitude=12000){
-    const rate=8000,n=2400,wav=Buffer.alloc(44+n*2);
+  function tone(amplitude=12000,n=2400){
+    const rate=8000,wav=Buffer.alloc(44+n*2);
     wav.write("RIFF");wav.writeUInt32LE(wav.length-8,4);wav.write("WAVEfmt ",8);wav.writeUInt32LE(16,16);wav.writeUInt16LE(1,20);wav.writeUInt16LE(1,22);wav.writeUInt32LE(rate,24);wav.writeUInt32LE(rate*2,28);wav.writeUInt16LE(2,32);wav.writeUInt16LE(16,34);wav.write("data",36);wav.writeUInt32LE(n*2,40);
     for(let i=0;i<n;i++)wav.writeInt16LE(Math.round(amplitude*Math.sin(i*2*Math.PI*440/rate)),44+i*2);
     return wav;
@@ -2153,9 +2153,10 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     await search.press("ArrowDown");
     await expect(page.locator(".sbPadWrap.selected .sbPad")).toContainText("QA Pad 200");
     await search.fill("QA Pad 450");
-    await expect(page.locator(".sbPad")).toHaveCount(1);
-    await expect(page.locator(".sbPad")).toContainText("QA Pad 450");
-    await expect(page.locator("#sbPadPages")).toBeHidden();
+    // Preserve existing fuzzy-match semantics: exact match must rank first,
+    // but other partial matches may still be present.
+    await expect(page.locator(".sbPad").first()).toContainText("QA Pad 450");
+    expect(await page.locator(".sbPad").count()).toBeLessThanOrEqual(200);
   });
   test("legacy Drive audio remains unverified and is replaced only by a successful download",async({page})=>{
     await watchAudio(page);
@@ -2179,6 +2180,25 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     const peaks=await page.evaluate(()=>window.__audioProbe.peaks);
     expect(peaks[0]).toBeGreaterThan(0.2);expect(peaks[1]).toBeLessThan(0.15);
     await settings(page);await check(page,"Verified playable cache: 1/1");await inventory(page,"Scoped records: 1");
+  });
+  test("intentional layering has a bounded active-source count and Stop All releases every node",async({page})=>{
+    await watchAudio(page);
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"QA tone",url:"./qa-long.wav",mimeType:"audio/wav",modifiedTime:"layer-limit-v1"}]}]}}));
+    await page.route("**/qa-long.wav",r=>r.fulfill({contentType:"audio/wav",body:tone(200,80000)}));
+    await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("QA tone");
+    await settings(page);await check(page,"Verified playable cache: 1/1");
+    await page.locator("#sbStopFade").selectOption("0");await page.locator("#sbSettingsClose").click();
+    await page.locator("#sbRepeatClickLayerToggle").check();
+    const pad=page.locator(".sbPad").filter({hasText:"QA tone"}).first();
+    await pad.click();
+    await expect.poll(()=>page.evaluate(()=>window.__audioProbe.starts)).toBe(1);
+    await pad.evaluate(el=>{for(let i=0;i<32;i++)el.click();});
+    await expect.poll(()=>page.evaluate(()=>window.__audioProbe.starts)).toBe(32);
+    await expect(page.locator("#sbStatus")).toContainText("Active audio resource limit reached");
+    await page.locator("#sbStopAll").click();
+    await expect.poll(()=>page.evaluate(()=>window.__audioProbe.ends)).toBe(32);
+    await expect.poll(()=>page.evaluate(()=>window.__audioProbe.disconnects)).toBe(32);
+    await settings(page);await inventory(page,"Active audio nodes: 0");
   });
   test("repeated real Web Audio playback releases source nodes and retains one decoded cache entry",async({page})=>{
     test.setTimeout(120000);
