@@ -2062,6 +2062,45 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
       expect(requests).toBe(1);
     }finally{release();}
   });
+  test("Stop All aborts a play-only download and the next explicit play starts normally",async({page})=>{
+    await watchAudio(page);
+    await page.addInitScript(()=>{
+      const original=window.fetch;
+      window.__qaPlayAborts=0;
+      window.fetch=function(input,init){
+        if(String(input).includes("/qa-play-only?")&&init?.signal) {
+          init.signal.addEventListener("abort",()=>window.__qaPlayAborts++,{once:true});
+        }
+        return original.call(this,input,init);
+      };
+    });
+    let requests=0,release;
+    const gate=new Promise(resolve=>{release=resolve;});
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files?*",r=>r.fulfill({json:{files:[{id:"qa-play-only",name:"QA tone.wav",mimeType:"audio/wav",modifiedTime:"v1"}]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files/qa-play-only?*",async r=>{
+      if(++requests===1){await gate;try{await r.fulfill({contentType:"audio/wav",body:tone()});}catch(_){}}
+      else await r.fulfill({contentType:"audio/wav",body:tone()});
+    });
+    try{
+      await page.goto("soundboard.html");await settings(page);
+      await page.locator("#sbPreload").uncheck();
+      await page.locator("#sbApiKey").fill("qa-test-key");await page.locator("#sbFolder").fill("qa-test-folder");
+      await page.locator("#sbRefresh").click();await expect(page.locator("#sbPads")).toContainText("QA tone");
+      await page.locator("#sbSettingsClose").click();
+      const pad=page.locator(".sbPad").filter({hasText:"QA tone"}).first();
+      await pad.click();await expect.poll(()=>requests).toBe(1);
+      await page.locator("#sbStopAll").click();
+      await expect.poll(()=>page.evaluate(()=>window.__qaPlayAborts)).toBe(1);
+      await expect(pad).toHaveAttribute("aria-pressed","false");
+      expect(await page.evaluate(()=>window.__audioProbe.starts)).toBe(0);
+      release();
+      await play(page,1);
+      expect(requests).toBe(2);
+      expect(await page.evaluate(()=>window.__audioProbe.starts)).toBe(1);
+      await settings(page);await inventory(page,"Active audio nodes: 0");
+    }finally{release();}
+  });
   test("Drive pagination deduplicates IDs and retains the previous complete catalog on a repeated token",async({page})=>{
     const calls=[];
     let bad=false;
