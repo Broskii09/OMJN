@@ -465,32 +465,31 @@ function initUiPrefs(){
   }
 
   async function ensureAudioReady(){
+    let timeout;
     try{
       if(ctx.state !== "running"){
-        await ctx.resume();
-      }
-
-      // Safari sometimes needs an actual start/stop while inside a user gesture.
-      if(ctx.state !== "running"){
+        // Start both operations synchronously within the actual user gesture.
+        const resume=ctx.resume();
         try{
-          const osc = ctx.createOscillator();
-          const g = ctx.createGain();
-          g.gain.value = 0;
+          const osc=ctx.createOscillator(),g=ctx.createGain();
+          g.gain.value=0;
           osc.connect(g).connect(ctx.destination);
-          osc.start();
-          osc.stop(ctx.currentTime + 0.01);
+          const cleanup=()=>{try{osc.disconnect();}catch(_){}try{g.disconnect();}catch(_){}};
+          osc.onended=cleanup;
+          try{osc.start();osc.stop(ctx.currentTime+0.01);}catch(_){cleanup();}
         }catch(_){}
-        await ctx.resume();
+        // A blocked resume can remain pending indefinitely. Leave the enable
+        // overlay available for a new intentional user gesture.
+        await Promise.race([resume,new Promise(resolve=>{timeout=setTimeout(resolve,3000);})]);
       }
-
-      audioEnabled = (ctx.state === "running");
+      audioEnabled=(ctx.state==="running");
       showEnableOverlay(!audioEnabled);
       return audioEnabled;
     }catch(_){
-      audioEnabled = false;
+      audioEnabled=false;
       showEnableOverlay(true);
       return false;
-    }
+    }finally{clearTimeout(timeout);}
   }
 
   audioEnabled = (ctx.state === "running");
@@ -498,7 +497,7 @@ function initUiPrefs(){
   try{
     ctx.addEventListener("statechange", () => {
       audioEnabled = (ctx.state === "running");
-      if(!audioEnabled) showEnableOverlay(true);
+      showEnableOverlay(!audioEnabled);
     });
   }catch(_){}
   initUiPrefs();
@@ -1215,6 +1214,7 @@ function setStatus(msg, isErr=false){
     document.getElementById("sbPadPageLabel").textContent=`Showing ${total?padPage*PAD_PAGE_SIZE+1:0}–${Math.min(total,(padPage+1)*PAD_PAGE_SIZE)} of ${total}`;
   }
   function changePadPage(delta){
+    flushSearchRender();
     const next=Math.max(0,Math.min(Math.ceil(lastRendered.length/PAD_PAGE_SIZE)-1,padPage+delta));
     if(next===padPage)return;
     padPage=next;selectedIdx=searchQuery.trim()?padPage*PAD_PAGE_SIZE:-1;
@@ -1433,6 +1433,7 @@ function setStatus(msg, isErr=false){
   }
 
   function clampSelected(delta){
+    flushSearchRender();
     if(!lastRendered.length) return;
     const start=selectedIdx<0?padPage*PAD_PAGE_SIZE-1:selectedIdx;
     selectedIdx = Math.max(0, Math.min(lastRendered.length - 1, start + delta));
@@ -1441,6 +1442,7 @@ function setStatus(msg, isErr=false){
   }
 
   function playSelected(){
+    flushSearchRender();
     const s = lastRendered[selectedIdx];
     if(s) playSound(s);
   }
@@ -1669,12 +1671,15 @@ function setStatus(msg, isErr=false){
 
   // ---- Search + keyboard-first controls ----
   let searchDebounce = null;
+  function flushSearchRender(){
+    if(searchDebounce===null)return;
+    clearTimeout(searchDebounce);searchDebounce=null;
+    selectedIdx=String(searchQuery||"").trim()?0:-1;
+    renderPads();
+  }
   function scheduleSearchRender(){
-    if(searchDebounce) clearTimeout(searchDebounce);
-    searchDebounce = setTimeout(() => {
-      selectedIdx = String(searchQuery || "").trim() ? 0 : -1;
-      renderPads();
-    }, 90);
+    if(searchDebounce!==null)clearTimeout(searchDebounce);
+    searchDebounce=setTimeout(flushSearchRender,90);
   }
 
   if(els.search){
@@ -1747,6 +1752,9 @@ function setStatus(msg, isErr=false){
       }
       return;
     }
+
+    // Search input already handled navigation and Enter; do not process it twice.
+    if(e.defaultPrevented)return;
 
     // ---- STOP HOTKEYS ----
     // SPACE = Stop All (panic stop) (always instant)
