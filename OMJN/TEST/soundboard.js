@@ -121,7 +121,7 @@ function sbScopedStorageKey(suffix, legacyKey = ""){
   }
 
   function isHotkeyBlockedTarget(el){
-    return !!(el && typeof el.closest === "function" && el.closest("button, a[href], summary, [role='button'], .sbSplitHandle"));
+    return !!(el && typeof el.closest === "function" && el.closest("button, a[href], summary, [role='button'], .sbSplitHandle, [contenteditable]:not([contenteditable='false'])"));
   }
 
   function getModalFocusables(modal){
@@ -419,6 +419,7 @@ function initUiPrefs(){
   // Limit retained decoded PCM, not persistent audio or currently playing nodes.
   const DECODED_CACHE_BUDGET=256*1024*1024;
   let cacheWriteFailures=0,lastCacheWriteError="",decodeEvictions=0,preloadGeneration=0;
+  const audioStats={peakPending:0,canceledPending:0,peakActive:0,peakActiveBytes:0,peakDecode:0,peakQueued:0,supersededDrive:0};
   function decodedBytes(buffer){return buffer?buffer.length*buffer.numberOfChannels*4:0;}
   function trimDecodedCache(){
     let total=0;for(const entry of soundCache.values())total+=decodedBytes(entry.buffer);
@@ -661,6 +662,7 @@ function setStatus(msg, isErr=false){
   }
 
   function stopSound(soundId, fadeMs = stopFadeMs){
+    cancelPendingSound(soundId);
     const set = playing.get(soundId);
     if(!set || !set.size) return;
     const f = Math.max(0, Number(fadeMs || 0));
@@ -690,42 +692,40 @@ function setStatus(msg, isErr=false){
   }
 
   let playbackGeneration=0;
-  function stopAll(fadeMs = stopFadeMs){
+  const pendingBySound=new Map();
+  function cancelPendingSound(id){
+    for(const token of pendingBySound.get(id)||[]){
+      if(!token.canceled){token.canceled=true;audioStats.canceledPending++;}
+    }
+    const entry=soundCache.get(id);
+    if(entry?.loading&&!entry.preloadOwner)cancelDecodeEntry(id,entry);
+  }
+  function stopAll(){
+    // Emergency stop always bypasses the ordinary per-pad fade.
     playbackGeneration++;
+    for(const id of pendingBySound.keys())cancelPendingSound(id);
     for(const [id,entry] of soundCache){
       if(entry.loading&&!entry.preloadOwner)cancelDecodeEntry(id,entry);
     }
-    const f = Math.max(0, Number(fadeMs || 0));
-    if(f <= 0){
-      const activeIds = [...playing.keys()];
-      for(const [, set] of playing.entries()){
-        for(const inst of Array.from(set)){
-          try{ inst.src.stop(0); }catch(_){ }
-        }
-      }
-      playing.clear();
-      activeIds.forEach((soundId) => syncPadPlaybackState(soundId));
-      return;
+    const activeIds=[...playing.keys()];
+    // Count/stop the real nodes, including ones already fading or awaiting ended.
+    for(const inst of activeAudioNodes){
+      try{inst.src.stop(0);}catch(_){}
     }
-
-    const t0 = ctx.currentTime;
-    const dur = Math.min(5000, f) / 1000;
-    for(const [, set] of playing.entries()){
-      for(const inst of Array.from(set)){
-        try{
-          const g = inst.gain.gain;
-          g.cancelScheduledValues(t0);
-          g.setValueAtTime(g.value, t0);
-          g.linearRampToValueAtTime(0, t0 + dur);
-          inst.src.stop(t0 + dur + 0.015);
-        }catch(_){
-          try{ inst.src.stop(0); }catch(__){}
-        }
-      }
+    playing.clear();
+    activeIds.forEach(syncPadPlaybackState);
+    // Generic iframe embeds have no verified stop/acknowledgment integration.
+    // Never unload them or claim that all music stopped.
+    if(els.embedFrameWrap?.querySelector("iframe")){
+      const notice=document.getElementById("sbExternalStopStatus");
+      if(notice)notice.hidden=false;
     }
   }
-
-  els.stopAll.addEventListener("click", () => stopAll(stopFadeMs));
+  els.stopAll.addEventListener("click", stopAll);
+  document.getElementById("sbExternalStopVerified")?.addEventListener("click",()=>{
+    const notice=document.getElementById("sbExternalStopStatus");
+    if(notice&&confirm("Have you checked the embedded player's own controls and verified its playback is stopped?"))notice.hidden=true;
+  });
 
   // ---- IndexedDB cache ----
   const DB_NAME = "omjn_soundboard";
@@ -885,15 +885,8 @@ function setStatus(msg, isErr=false){
     renderCategories();
   }
 
-  function pruneFavRecents(){
-    // Drop IDs that no longer exist (deleted/renamed/manifest changed)
-    if(!soundById || !soundById.size) return;
-    const exists = (id) => soundById.has(id);
-    const nextFav = favList.filter(exists);
-    const nextRec = recents.filter(exists);
-    if(nextFav.length !== favList.length){ favList = nextFav; saveFavList(); }
-    if(nextRec.length !== recents.length){ recents = nextRec; saveRecents(); }
-  }
+  // Filter unavailable favorites/recents for display only. Catalog replacement,
+  // partial scans and source switches never delete user preference identities.
 
   function getFavSounds(){
     return favList.map(id => soundById.get(id)).filter(Boolean);
@@ -920,8 +913,37 @@ function setStatus(msg, isErr=false){
   let snapshot = loadJson(SNAPSHOT_KEY, {});
   if(!snapshot || typeof snapshot !== "object") snapshot = {};
 
+  const MODE_KEY=OMJN.scopedKey("soundboard.hotkeyMode.v1");
+  const BINDING_KEY=OMJN.scopedKey("soundboard.fixedSources.v1");
+  let hotkeyMode=localStorage.getItem(MODE_KEY);
+  if(hotkeyMode!=="manual"&&hotkeyMode!=="learned"){
+    // Existing learning/pinning configuration keeps its legacy mode.
+    hotkeyMode=[USAGE_KEY,PINS_KEY,FREEZE_KEY,SNAPSHOT_KEY].some(k=>localStorage.getItem(k)!==null)?"learned":"manual";
+    try{localStorage.setItem(MODE_KEY,hotkeyMode);}catch(_){}
+  }
+  const savedBindings=loadJson(BINDING_KEY,{});
+  let fixedSources={pins:{...(savedBindings?.pins||{})},snapshot:{...(savedBindings?.snapshot||{})}};
+  let snapshotKnown=localStorage.getItem(SNAPSHOT_KEY)!==null;
+  let catalogCanLearn=false;
   let hotkeyAssign = {};   // key -> soundId
-  let hotkeyBySound = {};  // soundId -> key
+  let hotkeyBySound = Object.create(null);
+  let reservedHotkeys={};
+  const modeControl=document.getElementById("sbLearnedHotkeys");
+  if(modeControl){
+    modeControl.checked=hotkeyMode==="learned";
+    modeControl.addEventListener("change",()=>{
+      hotkeyMode=modeControl.checked?"learned":"manual";
+      try{localStorage.setItem(MODE_KEY,hotkeyMode);}catch(_){}
+      computeHotkeys();renderPads();
+    });
+  }
+  document.getElementById("sbReleaseMissingPins")?.addEventListener("click",()=>{
+    const missing=HOTKEY_KEYS.filter(k=>pinned[k]&&!bindingAvailable("pins",k,pinned[k]));
+    if(!missing.length||!confirm("Release unavailable manual pins "+missing.join(", ")+"?"))return;
+    for(const k of missing){delete pinned[k];delete fixedSources.pins[k];}
+    saveJson(PINS_KEY,pinned);saveJson(BINDING_KEY,fixedSources);
+    computeHotkeys();renderPads();
+  });
 
   if(els.freezeHotkeys){
     els.freezeHotkeys.checked = !!freezeHotkeys;
@@ -951,97 +973,115 @@ function setStatus(msg, isErr=false){
     const next = decayedScore(rec, now) + 1;
     usage[soundId] = { score: next, ts: now };
     saveJson(USAGE_KEY, usage);
-    if(!freezeHotkeys){
+    if(hotkeyMode==="learned"&&!freezeHotkeys){
       computeHotkeys();
     }
   }
 
+  function bindingAvailable(kind,key,id){
+    const sound=soundById.get(id);
+    if(!sound)return false;
+    const source=fixedSources[kind][key];
+    // Drive IDs are stable; local IDs are positional and require source provenance.
+    if(source)return source===sound.sourceKey;
+    return !String(sound.sourceKey||"").startsWith("local:");
+  }
   function getPinnedKeyForSound(soundId){
     for(const k of HOTKEY_KEYS){
-      if(pinned[k] === soundId) return k;
+      if(pinned[k] === soundId&&bindingAvailable("pins",k,soundId)) return k;
     }
     return "";
   }
-
-  function setPinnedKey(slotKey, soundId){
-    // Enforce uniqueness: a sound can only be pinned to one key
-    if(soundId){
-      for(const k of HOTKEY_KEYS){
-        if(pinned[k] === soundId) delete pinned[k];
+  function rememberLegacyLocalBindings(){
+    // Recover provenance only from the previous persisted catalog, before replacing it.
+    // A positional local ID with no provenance remains reserved until explicit repinning.
+    try{
+      const raw=localStorage.getItem(CATALOG_KEY+"local");
+      if(!raw||raw.length>512*1024)return;
+      const saved=JSON.parse(raw);
+      if(saved.version!==1||saved.source!=="local"||!Array.isArray(saved.categories))return;
+      const sources=new Map(),duplicates=new Set();
+      for(const c of saved.categories)for(const sound of c.sounds||[]){
+        if(sources.has(sound.id))duplicates.add(sound.id);
+        if(/^local:[a-f0-9]{64}$/.test(sound.sourceKey||""))sources.set(sound.id,sound.sourceKey);
       }
-    }
-
-    if(slotKey && soundId){
-      pinned[slotKey] = soundId;
-    }else if(slotKey){
-      delete pinned[slotKey];
-    }
-
-    saveJson(PINS_KEY, pinned);
-    computeHotkeys();
-    renderPads();
+      let changed=false;
+      for(const [kind,map] of [["pins",pinned],["snapshot",snapshot]])for(const key of HOTKEY_KEYS){
+        const id=map[key],source=sources.get(id);
+        if(!fixedSources[kind][key]&&source&&!duplicates.has(id)){fixedSources[kind][key]=source;changed=true;}
+      }
+      if(changed)saveJson(BINDING_KEY,fixedSources);
+    }catch(_){}
   }
-
+  function setPinnedKey(slotKey, soundId){
+    if(!HOTKEY_KEYS.includes(slotKey))return false;
+    if(soundId){
+      const existing=pinned[slotKey];
+      const frozen=hotkeyMode==="learned"&&freezeHotkeys&&snapshotKnown?snapshot[slotKey]:null;
+      if((existing&&existing!==soundId)||(frozen&&frozen!==soundId)){
+        const message="Hotkey "+slotKey+" is already reserved. Release its pin or unfreeze hotkeys before assigning another sound.";
+        setStatus(message,true);if(els.resultMeta)els.resultMeta.textContent=message;
+        return false;
+      }
+      const sound=soundById.get(soundId);
+      if(!sound)return false;
+      for(const k of HOTKEY_KEYS){
+        if(pinned[k]===soundId){delete pinned[k];delete fixedSources.pins[k];}
+      }
+      pinned[slotKey]=soundId;fixedSources.pins[slotKey]=sound.sourceKey||"drive:"+soundId;
+    }else{
+      delete pinned[slotKey];delete fixedSources.pins[slotKey];
+    }
+    saveJson(PINS_KEY,pinned);saveJson(BINDING_KEY,fixedSources);
+    computeHotkeys();renderPads();return true;
+  }
   function computeHotkeys(opts={}){
-    const now = Date.now();
-    const all = Array.from(soundById.values());
-    const ranked = all
-      .map(s => ({ id: s.id, score: decayedScore(usage[s.id], now), name: String(s._displayName || s.name || "") }))
-      .sort((a,b) => (b.score - a.score) || a.name.localeCompare(b.name))
-      .map(x => x.id);
-
-    const used = new Set();
-    const out = {};
-
-    // 1) pins first
+    const now=Date.now(),used=new Set(),out={},reserved={};
+    const ranked=Array.from(soundById.values())
+      .map(s=>({id:s.id,score:decayedScore(usage[s.id],now),name:String(s._displayName||s.name||"")}))
+      .sort((a,b)=>(b.score-a.score)||a.name.localeCompare(b.name)).map(x=>x.id);
     for(const key of HOTKEY_KEYS){
-      const id = pinned[key];
-      if(id && soundById.has(id) && !used.has(id)){
-        out[key] = id;
-        used.add(id);
-      }
+      const id=pinned[key];
+      if(!id)continue;
+      if(bindingAvailable("pins",key,id)&&!used.has(id)){out[key]=id;used.add(id);}
+      else reserved[key]="pin";
     }
-
-    // 2) frozen snapshot next
-    const hasSnapshot = snapshot && Object.keys(snapshot).length > 0;
-    const snap = (freezeHotkeys && hasSnapshot && !opts.updateSnapshot) ? snapshot : null;
-
-    let idx = 0;
-    const nextRanked = () => {
-      while(idx < ranked.length){
-        const id = ranked[idx++];
-        if(!id) continue;
-        if(used.has(id)) continue;
-        return id;
-      }
-      return null;
-    };
-
+    const learned=hotkeyMode==="learned";
+    const capture=learned&&freezeHotkeys&&catalogCanLearn&&(opts.updateSnapshot||!snapshotKnown);
+    const useSnapshot=learned&&freezeHotkeys&&snapshotKnown&&!capture;
     for(const key of HOTKEY_KEYS){
-      if(out[key]) continue;
-      let candidate = snap ? snap[key] : null;
-      if(candidate && soundById.has(candidate) && !used.has(candidate)){
-        out[key] = candidate;
-        used.add(candidate);
-        continue;
+      if(out[key]||reserved[key])continue;
+      if(useSnapshot){
+        const id=snapshot[key];
+        if(id&&bindingAvailable("snapshot",key,id)&&!used.has(id)){out[key]=id;used.add(id);}
+        else if(id)reserved[key]="frozen";
+        continue; // Frozen empty or unavailable slots never receive a fallback.
       }
-      const pick = nextRanked();
-      if(pick){
-        out[key] = pick;
-        used.add(pick);
-      }
+      if(!learned||!catalogCanLearn)continue;
+      const id=ranked.find(id=>!used.has(id));
+      if(id){out[key]=id;used.add(id);}
     }
-
-    hotkeyAssign = out;
-    hotkeyBySound = {};
-    for(const key of HOTKEY_KEYS){
-      const id = out[key];
-      if(id) hotkeyBySound[id] = key;
+    hotkeyAssign=out;reservedHotkeys=reserved;hotkeyBySound=Object.create(null);
+    for(const key of HOTKEY_KEYS)if(out[key])hotkeyBySound[out[key]]=key;
+    if(capture){
+      // Do not destroy an unavailable manual pin or its provenance.
+      snapshot={...out};fixedSources.snapshot={};snapshotKnown=true;
+      for(const [key,id] of Object.entries(out))fixedSources.snapshot[key]=soundById.get(id)?.sourceKey||"drive:"+id;
+      saveJson(SNAPSHOT_KEY,snapshot);saveJson(BINDING_KEY,fixedSources);
     }
-
-    if(freezeHotkeys && (opts.updateSnapshot || !hasSnapshot)){
-      snapshot = { ...out };
-      saveJson(SNAPSHOT_KEY, snapshot);
+    const notice=document.getElementById("sbHotkeyStatus");
+    if(notice)notice.textContent=(learned?"Learned mode":"Manual mode")+
+      (Object.keys(reserved).length?" • Reserved unavailable keys: "+Object.keys(reserved).join(", "):"")+
+      (learned&&!catalogCanLearn&&!useSnapshot?" • Automatic assignments suspended until a complete catalog is available.":"");
+    const release=document.getElementById("sbReleaseMissingPins");
+    if(release)release.disabled=!HOTKEY_KEYS.some(k=>pinned[k]&&!bindingAvailable("pins",k,pinned[k]));
+    // Keep mounted hints consistent with the effective routing after usage changes.
+    for(const pad of els.pads?.querySelectorAll(".sbPad")||[]){
+      const key=hotkeyBySound[pad.dataset.soundId]||"";
+      let hint=pad.querySelector(".sbHotkey");
+      if(!key){hint?.remove();continue;}
+      if(!hint){hint=document.createElement("div");hint.className="sbHotkey";pad.querySelector(".sbPadTop")?.appendChild(hint);}
+      hint.textContent=key;hint.title="Assigned hotkey";
     }
   }
 
@@ -1130,7 +1170,8 @@ function setStatus(msg, isErr=false){
     return out;
   }
 
-  function indexSounds({partial=false}={}){
+  function indexSounds({partial=false,authoritative=!partial}={}){
+    catalogCanLearn=authoritative;
     soundById = new Map();padPage=0;padViewKey="";
     for(const c of categories){
       for(const s of c.sounds){
@@ -1144,7 +1185,11 @@ function setStatus(msg, isErr=false){
       }
     }
     for(const [id,entry] of soundCache){const sound=soundById.get(id);if(!sound||entry.identity!==soundIdentity(sound))cancelDecodeEntry(id,entry);}
-    if(!partial)pruneFavRecents();
+    // Cancel requests for absent/replaced identities, including requests waiting for audio activation.
+    for(const [id,tokens] of pendingBySound){
+      const sound=soundById.get(id);
+      for(const token of tokens)if(!token.canceled&&(!sound||token.identity!==soundIdentity(sound))){token.canceled=true;audioStats.canceledPending++;}
+    }
     computeHotkeys();
   }
 
@@ -1255,7 +1300,7 @@ function setStatus(msg, isErr=false){
       soundsToShow = baseSounds;
       els.padsTitle.textContent = scopeLabel;
       if(els.resultMeta){
-        els.resultMeta.textContent = "Tip: type anywhere to search • Up/Down selects • Enter toggles • 1–9/0 triggers your Learning Hotkeys (when not typing).";
+        els.resultMeta.textContent = "Tip: type anywhere to search • Up/Down selects • Enter toggles • 1–9/0 triggers assigned hotkeys (when not typing).";
       }
     }
 
@@ -1308,7 +1353,7 @@ function setStatus(msg, isErr=false){
           <div class="sbPadNameWrap">
             <div class="sbPadName">${nameHtml}</div>
           </div>
-          ${hk ? `<div class="sbHotkey" title="Learning hotkey">${escapeHtml(hk)}</div>` : ""}
+          ${hk ? `<div class="sbHotkey" title="Assigned hotkey">${escapeHtml(hk)}</div>` : ""}
         </div>
         <div class="sbPadMeta">
           ${showCatPill ? `<div class="sbPill">${escapeHtml(s._catLabel || "")}</div>` : ""}
@@ -1373,7 +1418,7 @@ function setStatus(msg, isErr=false){
         if(!next){
           if(prev) setPinnedKey(prev, null);
         }else{
-          setPinnedKey(next, s.id);
+          if(!setPinnedKey(next, s.id))pinSelect.value=prev||"";
         }
       });
       // prevent pad click when interacting
@@ -1489,9 +1534,10 @@ function setStatus(msg, isErr=false){
       await new Promise((resolve,reject)=>{
         const grant=()=>{signal.removeEventListener("abort",cancel);resolve();};
         const cancel=()=>{const i=decodeQueue.indexOf(grant);if(i>=0){decodeQueue.splice(i,1);reject(abortError());}};
-        decodeQueue.push(grant);signal.addEventListener("abort",cancel,{once:true});
+        decodeQueue.push(grant);audioStats.peakQueued=Math.max(audioStats.peakQueued,decodeQueue.length);signal.addEventListener("abort",cancel,{once:true});
       });
     }else activeDecodeJobs++;
+    audioStats.peakDecode=Math.max(audioStats.peakDecode,activeDecodeJobs);
     try{if(signal.aborted)throw abortError();return await work();}
     finally{
       const next=decodeQueue.shift();
@@ -1588,13 +1634,19 @@ function setStatus(msg, isErr=false){
   let pendingSoundPlays=0;
   async function playSound(sound){
     if(pendingSoundPlays>=MAX_PENDING_PLAYS){setStatus("Too many pending audio requests; try again.",true);return;}
-    pendingSoundPlays++;
-    try{return await playSoundInternal(sound,playbackGeneration);}finally{pendingSoundPlays--;}
+    const token={canceled:false,identity:soundIdentity(sound)};
+    let tokens=pendingBySound.get(sound.id);
+    if(!tokens){tokens=new Set();pendingBySound.set(sound.id,tokens);}
+    tokens.add(token);pendingSoundPlays++;
+    audioStats.peakPending=Math.max(audioStats.peakPending,pendingSoundPlays);
+    try{return await playSoundInternal(sound,playbackGeneration,token);}
+    finally{pendingSoundPlays--;tokens.delete(token);if(!tokens.size&&pendingBySound.get(sound.id)===tokens)pendingBySound.delete(sound.id);}
   }
-  async function playSoundInternal(sound,generation){
+  async function playSoundInternal(sound,generation,token){
+    const canceled=()=>token.canceled||generation!==playbackGeneration;
     if(!audioEnabled || ctx.state !== "running"){
       const ready = await ensureAudioReady();
-      if(generation!==playbackGeneration)return;
+      if(canceled())return;
       if(!ready){
         setStatus("Audio is blocked. Click Enable Audio, then try the pad again.", true);
         return;
@@ -1618,8 +1670,10 @@ function setStatus(msg, isErr=false){
         return;
       }
 
+      if(canceled())return;
+      if(soundIdentity(soundById.get(sound.id)||{})!==token.identity)throw Error("Sound changed; choose the current pad again.");
       const buffer = await ensureDecoded(sound);
-      if(generation!==playbackGeneration)return;
+      if(canceled())return;
       if(soundIdentity(soundById.get(sound.id)||{})!==soundIdentity(sound))throw Error("Sound changed during loading; choose the current pad again.");
       // Multiple pending requests can resolve together; non-layered pads must not stack.
       if(isSoundPlaying(sound.id)&&!isRepeatClickLayeringEnabled(sound.id))return;
@@ -1639,6 +1693,8 @@ function setStatus(msg, isErr=false){
       if(!set){ set = new Set(); playing.set(sound.id, set); }
       const inst = { src, gain,bytes };
       set.add(inst);activeAudioNodes.add(inst);
+      audioStats.peakActive=Math.max(audioStats.peakActive,activeAudioNodes.size);
+      audioStats.peakActiveBytes=Math.max(audioStats.peakActiveBytes,activeBytes+bytes);
       syncPadPlaybackState(sound.id);
 
       src.onended = () => {
@@ -1662,7 +1718,7 @@ function setStatus(msg, isErr=false){
       bumpUsage(sound.id);
       setStatus(`Playing "${sound.name}".`+(soundCache.get(sound.id)?.legacy?" Legacy unverified audio fallback.":""), false);
     }catch(e){
-      if(generation!==playbackGeneration)return;
+      if(canceled())return;
       console.error(e);
       const msg = e?.message ? ` ${e.message}` : "";
       setStatus(`Could not play "${sound.name}".${msg}`, true);
@@ -1760,7 +1816,7 @@ function setStatus(msg, isErr=false){
     // SPACE = Stop All (panic stop) (always instant)
     if(!isTypingField && !isInteractiveControl && e.code === "Space"){
       e.preventDefault();
-      stopAll(0);
+      stopAll();
       return;
     }
 
@@ -1769,7 +1825,7 @@ function setStatus(msg, isErr=false){
       e.preventDefault();
       const sel = lastRendered[selectedIdx];
       if(sel) stopSound(sel.id, stopFadeMs);
-      else stopAll(stopFadeMs);
+      else stopAll();
       return;
     }
 
@@ -1800,6 +1856,7 @@ function setStatus(msg, isErr=false){
       if(HOTKEY_KEYS.includes(key)){
         const id = hotkeyAssign[key];
         const s = id ? soundById.get(id) : null;
+        if(reservedHotkeys[key]){e.preventDefault();setStatus("Hotkey "+key+" is reserved; its assigned sound is unavailable.",true);return;}
         if(s){
           e.preventDefault();
           playSound(s);
@@ -1857,8 +1914,9 @@ function setStatus(msg, isErr=false){
           ids.add(s.id);return {...s,downloadUrl:isDrive&&apiKey?driveDownloadUrl(apiKey,s.id):""};
         })};
       });
-      categories=restored;catalogGeneration++;catalogMode="cached";
-      indexSounds();activeCategoryId="__all";renderCategories();renderPads();
+      rememberLegacyLocalBindings();
+      categories=restored;catalogGeneration++;catalogMode="cached";activeDriveFolder=isDrive?source.slice(6):"";
+      indexSounds({authoritative:false});activeCategoryId="__all";renderCategories();renderPads();
       setStatus("Loaded cached catalog ("+count+" sounds). Check offline readiness; not all audio may be cached.",false);return true;
     }catch(_){return false;}
   }
@@ -1891,10 +1949,14 @@ function setStatus(msg, isErr=false){
       if(generation!==catalogGeneration)throw Error("Catalog changed; run inventory again.");
       let decoded=0,decodedCount=0;for(const entry of soundCache.values()){if(entry.buffer){decoded+=decodedBytes(entry.buffer);decodedCount++;}}
       const mib=n=>(n/1048576).toFixed(2)+" MiB";
-      const active=activeAudioNodes.size;
+      const active=activeAudioNodes.size,activeBytes=[...activeAudioNodes].reduce((n,node)=>n+node.bytes,0);
       output.textContent="Scoped records: "+summary.scoped+" • Current catalog keys: "+summary.current+" • Retained noncurrent keys: "+summary.retained+
         " • Stored payload: "+mib(summary.bytes)+" • Unknown payloads: "+summary.unknown+" • Other/legacy records (not attributed): "+summary.other+
         " • Decoded cache: "+decodedCount+" buffers / "+mib(decoded)+" • Memory evictions: "+decodeEvictions+" • Active audio nodes: "+active+
+        " • Active accounted PCM: "+mib(activeBytes)+" / peak "+mib(audioStats.peakActiveBytes)+" • Peak active nodes: "+audioStats.peakActive+
+        " • Pending plays: "+pendingSoundPlays+" / peak "+audioStats.peakPending+" • Canceled requests: "+audioStats.canceledPending+
+        " • Decode jobs: "+activeDecodeJobs+" / peak "+audioStats.peakDecode+" • Queued decode jobs: "+decodeQueue.length+" / peak "+audioStats.peakQueued+
+        " • Superseded Drive refreshes: "+audioStats.supersededDrive+
         " • Cache write failures this session: "+cacheWriteFailures+(lastCacheWriteError?" ("+lastCacheWriteError+")":"")+
         (summary.truncated||soundById.size>4096?" • Partial inventory (scan limit reached).":"")+
         ". Metadata only; use Check Offline Audio to verify bytes. No cache records changed or deleted.";
@@ -1928,6 +1990,7 @@ function setStatus(msg, isErr=false){
 
   async function loadLocalManifest(){
     try{
+      const requested=catalogGeneration;
       const r = await fetch("./soundboard_manifest.json", { cache: "no-cache" });
       if(!r.ok) return false;
       const j = await r.json();
@@ -1948,10 +2011,13 @@ function setStatus(msg, isErr=false){
         const url=new URL(sound.downloadUrl,location.href).href;
         try{sound.sourceKey="local:"+await audioHash(new TextEncoder().encode(url));}catch(_){sound.sourceKey="local:unverified:"+url;}
       }
-      categories=next;catalogGeneration++;catalogMode="online/local";
+      if(requested!==catalogGeneration)return false;
+      rememberLegacyLocalBindings();
+      categories=next;catalogGeneration++;catalogMode="online/local";activeDriveFolder="";
       if(next.every(c=>c.sounds.every(s=>/^local:[a-f0-9]{64}$/.test(s.sourceKey))))saveCatalog("local");
 
-      indexSounds();
+      const expectsDrive=!!String(els.apiKey.value||"").trim()&&!!parseFolderId(els.folder.value)&&!(IS_LOCAL_SOUNDBOARD&&isBakedDriveConfig(els.apiKey.value,els.folder.value));
+      indexSounds({authoritative:!expectsDrive});
 
       activeCategoryId = "__all";
       renderCategories();
@@ -2030,14 +2096,35 @@ const cfg = loadCfg();
   saveCfg(); // persist defaults locally so you don't have to re-enter them
 
 
-  els.apiKey.addEventListener("change", saveCfg);
-  els.folder.addEventListener("change", saveCfg);
+  // Configuration changes invalidate the old request and its download URLs.
+  // Already verified bytes and active playback are not deleted or interrupted.
+  let driveRefreshController=null,activeDriveFolder="";
+  let currentDriveKey=String(els.apiKey.value||"").trim(),currentDriveFolder=parseFolderId(els.folder.value);
+  function reconcileDriveConfig(){
+    const key=String(els.apiKey.value||"").trim(),folder=parseFolderId(els.folder.value);
+    if(key===currentDriveKey&&folder===currentDriveFolder)return;
+    currentDriveKey=key;currentDriveFolder=folder;
+    if(driveRefreshController){audioStats.supersededDrive++;driveRefreshController.abort();driveRefreshController=null;}
+    catalogGeneration++;preloadGeneration++;
+    for(const sound of soundById.values()){
+      if(!String(sound.sourceKey||"").startsWith("drive:"))continue;
+      sound.downloadUrl="";
+      const entry=soundCache.get(sound.id);
+      cancelPendingSound(sound.id);
+      if(entry?.loading&&soundCache.get(sound.id)===entry)cancelDecodeEntry(sound.id,entry);
+    }
+    if(activeDriveFolder){catalogMode="cached";catalogCanLearn=false;computeHotkeys();}
+    setStatus("Drive configuration changed; refresh to use the new credentials. Existing cached audio is retained.",false);
+  }
+  for(const field of [els.apiKey,els.folder]){
+    field.addEventListener("input",reconcileDriveConfig);
+    field.addEventListener("change",()=>{reconcileDriveConfig();saveCfg();});
+  }
   els.preload.addEventListener("change", saveCfg);
 
 // ---- Refresh sounds ----
-let driveRefreshController=null,activeDriveFolder="";
 async function refreshFromDrive(){
-  saveCfg();
+  reconcileDriveConfig();saveCfg();
   const apiKey = String(els.apiKey.value||"").trim();
   const folderId = parseFolderId(els.folder.value);
   if(!apiKey || !folderId){
@@ -2049,13 +2136,15 @@ async function refreshFromDrive(){
     return;
   }
   setStatus("Loading sounds from Drive…", false);
-  driveRefreshController?.abort();
+  if(driveRefreshController){audioStats.supersededDrive++;driveRefreshController.abort();}
   const controller=new AbortController();driveRefreshController=controller;
   const budget={entries:0},seenSounds=new Set();
   const uniqueAudio=f=>{if(isFolder(f)||!isAudio(f)||seenSounds.has(f.id))return false;if(seenSounds.size>=4096)throw Error("Drive audio catalog exceeds safe 4096-sound limit.");seenSounds.add(f.id);return true;};
   const requested=++catalogGeneration;let incomplete=false;
+  const isCurrent=()=>!controller.signal.aborted&&requested===catalogGeneration&&parseFolderId(els.folder.value)===folderId&&String(els.apiKey.value||"").trim()===apiKey;
   try{
     const rootChildren = await driveList(apiKey, folderId,controller.signal,budget);
+    if(!isCurrent())return;
     const subfolders = rootChildren.filter(isFolder);
     if(subfolders.length>512)throw Error("Drive folder count exceeds safe limit.");
 
@@ -2081,11 +2170,12 @@ async function refreshFromDrive(){
     for(const sf of subfolders){
       let files = [];
       try{
-        if(controller.signal.aborted)return;
+        if(!isCurrent())return;
         files = await driveList(apiKey, sf.id,controller.signal,budget);
+        if(!isCurrent())return;
       }catch(e){
-        if(controller.signal.aborted)return;
-        incomplete=true;console.warn("Subfolder list failed:", sf.name, e);
+        if(!isCurrent())return;
+        incomplete=true;console.warn("Drive subfolder listing failed.");
       }
       const aud = files.filter(uniqueAudio);
       if(!aud.length) continue;
@@ -2103,9 +2193,9 @@ async function refreshFromDrive(){
       });
     }
 
-    if(requested!==catalogGeneration||parseFolderId(els.folder.value)!==folderId)return;
+    if(!isCurrent())return;
     if(incomplete){
-      if(catalogMode==="online Drive"&&activeDriveFolder===folderId){setStatus("Drive listing incomplete; retained current catalog.",true);return;}
+      if((catalogMode==="online Drive"||catalogMode==="cached")&&activeDriveFolder===folderId){setStatus("Drive listing incomplete; retained current catalog.",true);return;}
       if(restoreCatalog("drive:"+folderId,apiKey)){setStatus("Drive listing incomplete; retained cached catalog. Check offline readiness.",true);return;}
     }
     categories = cats;catalogMode=incomplete?"partial Drive":"online Drive";activeDriveFolder=folderId;
@@ -2125,10 +2215,9 @@ async function refreshFromDrive(){
       preloadAllVisible();
     }
   }catch(e){
-    console.error(e);
-    if(requested!==catalogGeneration||parseFolderId(els.folder.value)!==folderId)return;
-    if(catalogMode==="online Drive"&&activeDriveFolder===folderId)setStatus("Drive refresh failed; retained current catalog.",true);
-    else if(!restoreCatalog("drive:"+folderId,apiKey))setStatus("Could not load Drive folder. Check API key, sharing, and folder ID. "+String(e?.message||""), true);
+    if(!isCurrent())return;
+    if((catalogMode==="online Drive"||catalogMode==="cached")&&activeDriveFolder===folderId)setStatus("Drive refresh failed; retained current catalog.",true);
+    else if(!restoreCatalog("drive:"+folderId,apiKey))setStatus("Could not load Drive folder. Check API key, sharing, and folder ID.",true);
   }finally{if(driveRefreshController===controller)driveRefreshController=null;}
 }
 
@@ -2136,8 +2225,10 @@ els.refresh.addEventListener("click", refreshFromDrive);
 
 // Try local manifest first (optional). Then auto-refresh from Drive using baked defaults.
 (async () => {
+  const startupGeneration=catalogGeneration;
   let loadedLocalManifest = false;
   try{ loadedLocalManifest = await loadLocalManifest(); }catch(_){ }
+  if(!loadedLocalManifest&&startupGeneration!==catalogGeneration)return;
   if(!loadedLocalManifest)loadedLocalManifest=restoreCatalog("local");
   try{
     const hasKey = !!String(els.apiKey.value||"").trim();

@@ -2231,4 +2231,104 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     expect(downloads).toBe(initial);
     await settings(page);await inventory(page,"Decoded cache: 1 buffers");await expect(page.locator("#sbCacheInventoryStatus")).toContainText("Active audio nodes: 0");
   });
+  test("manual default, explicit learning, frozen and missing pins never fall through; preferences survive catalog changes",async({page})=>{
+    let files=[{id:"qa-a",name:"Alpha.wav",mimeType:"audio/wav",modifiedTime:"v1"},{id:"qa-b",name:"Beta.wav",mimeType:"audio/wav",modifiedTime:"v1"}];
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files?*",r=>r.fulfill({json:{files}}));
+    await page.goto("soundboard.html");await settings(page);
+    await page.locator("#sbPreload").uncheck();await page.locator("#sbApiKey").fill("qa-test-key");await page.locator("#sbFolder").fill("qa-test-folder");
+    await page.locator("#sbRefresh").click();await expect(page.locator("#sbStatus")).toContainText("Loaded 2 sound(s)");
+    await expect(page.locator("#sbLearnedHotkeys")).not.toBeChecked();
+    await page.locator("#sbSettingsClose").click();await expect(page.locator(".sbHotkey")).toHaveCount(0);
+    const alpha=page.locator('.sbPadWrap').filter({has:page.locator('.sbPad[data-sound-id="qa-a"]')});
+    const beta=page.locator('.sbPadWrap').filter({has:page.locator('.sbPad[data-sound-id="qa-b"]')});
+    await alpha.locator(".sbPinSelect").selectOption("1");await expect(alpha.locator(".sbHotkey")).toHaveText("1");
+    await beta.locator(".sbPinSelect").selectOption("1");await expect(beta.locator(".sbPinSelect")).toHaveValue("");
+    await alpha.locator(".sbFavMini").click();
+    await settings(page);await page.locator("#sbLearnedHotkeys").check();await page.locator("#sbFreezeHotkeys").check();
+    await page.locator("#sbSettingsClose").click();await expect(beta.locator(".sbHotkey")).toHaveText("2");
+    files=[{id:"qa-c",name:"Charlie.wav",mimeType:"audio/wav",modifiedTime:"v1"}];
+    await settings(page);await page.locator("#sbRefresh").click();await expect(page.locator("#sbStatus")).toContainText("Loaded 1 sound(s)");
+    await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys:");
+    await expect(page.locator("#sbReleaseMissingPins")).toBeEnabled();
+    await expect(page.locator(".sbHotkey")).toHaveCount(0);
+    const prefs=await page.evaluate(()=>["soundboard.pins.v1","soundboard.hotkeysSnapshot.v1","soundboard.favs.v1"].map(k=>JSON.parse(localStorage.getItem(OMJN.scopedKey(k)))));
+    expect(prefs[0]["1"]).toBe("qa-a");expect(prefs[1]["2"]).toBe("qa-b");expect(prefs[2]).toContain("qa-a");
+    files=[{id:"qa-a",name:"Alpha.wav",mimeType:"audio/wav",modifiedTime:"v2"},{id:"qa-b",name:"Beta.wav",mimeType:"audio/wav",modifiedTime:"v2"}];
+    await page.locator("#sbRefresh").click();await expect(page.locator("#sbStatus")).toContainText("Loaded 2 sound(s)");
+    await expect(alpha.locator(".sbHotkey")).toHaveText("1");await expect(beta.locator(".sbHotkey")).toHaveText("2");
+  });
+  test("cached and partial catalogs preserve absent favorites, recents and frozen snapshots",async({page})=>{
+    await page.addInitScript(()=>{
+      const put=(k,v)=>localStorage.setItem("omjn.test."+k,JSON.stringify(v));
+      put("soundboard.favs.v1",["qa-missing"]);put("soundboard.recents.v1",["qa-missing"]);
+      put("soundboard.pins.v1",{"1":"qa-missing"});put("soundboard.hotkeysSnapshot.v1",{"2":"qa-frozen"});
+      localStorage.setItem("omjn.test.soundboard.freezeHotkeys.v1","1");
+      put("soundboard.driveCfg.v1",{apiKey:"qa-test-key",folder:"qa-test-folder",preload:false});
+      put("soundboard.catalog.v1.drive:qa-test-folder",{version:1,source:"drive:qa-test-folder",categories:[{id:"general",label:"General",sounds:[{id:"qa-cached",name:"Cached.wav",sourceKey:"drive:qa-cached",modifiedTime:"v1"}]}]});
+    });
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"Local",sounds:[{name:"Local",url:"./local.wav"}]}]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files?*",r=>r.fulfill({status:403,body:"denied"}));
+    await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("Cached");
+    await expect(page.locator(".sbHotkey")).toHaveCount(0);
+    await settings(page);await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys:");
+    const prefs=await page.evaluate(()=>["soundboard.favs.v1","soundboard.recents.v1","soundboard.hotkeysSnapshot.v1"].map(k=>JSON.parse(localStorage.getItem(OMJN.scopedKey(k)))));
+    expect(prefs).toEqual([["qa-missing"],["qa-missing"],{"2":"qa-frozen"}]);
+  });
+  test("per-pad stop cancels pending play without destroying shared preload and next deliberate play works",async({page})=>{
+    await watchAudio(page);let release,requests=0;const gate=new Promise(resolve=>{release=resolve;});
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"QA tone",url:"./qa-pad-pending.wav",modifiedTime:"v1"}]}]}}));
+    await page.route("**/qa-pad-pending.wav",async r=>{requests++;await gate;await r.fulfill({contentType:"audio/wav",body:tone()});});
+    try{
+      await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("QA tone");await expect.poll(()=>requests).toBe(1);
+      await settings(page);await page.locator("#sbSettingsClose").click();
+      const wrap=page.locator(".sbPadWrap").filter({hasText:"QA tone"});
+      await wrap.locator(".sbPad").click();await wrap.getByRole("button",{name:"Stop",exact:true}).click();
+      release();await settings(page);await check(page,"Verified playable cache: 1/1");await inventory(page,"Canceled requests: 1");
+      expect(await page.evaluate(()=>window.__audioProbe.starts)).toBe(0);
+      await page.locator("#sbSettingsClose").click();await play(page,1);expect(requests).toBe(1);
+    }finally{release();}
+  });
+  test("visible Stop All bypasses individual fade and preserves explicit external uncertainty",async({page})=>{
+    await watchAudio(page);
+    await page.addInitScript(()=>{
+      const original=AudioBufferSourceNode.prototype.stop;
+      window.__qaStops=[];
+      AudioBufferSourceNode.prototype.stop=function(when){if(this.buffer)window.__qaStops.push(when);return original.call(this,when);};
+    });
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"QA tone",url:"./qa-stop.wav",modifiedTime:"v1"}]}]}}));
+    await page.route("**/qa-stop.wav",r=>r.fulfill({contentType:"audio/wav",body:tone(300,80000)}));
+    await page.route("https://embed.music.apple.com/**",r=>r.fulfill({body:"QA embedded player"}));
+    await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("QA tone");
+    await settings(page);await check(page,"Verified playable cache: 1/1");
+    await page.locator("#sbStopFade").selectOption("1000");await page.locator("#sbSettingsClose").click();
+    await page.locator(".sbPad").filter({hasText:"QA tone"}).click();
+    await expect.poll(()=>page.evaluate(()=>window.__audioProbe.starts)).toBe(1);
+    await page.locator("#sbStopAll").click();
+    await expect.poll(()=>page.evaluate(()=>window.__qaStops.at(-1))).toBe(0);
+    await expect.poll(()=>page.evaluate(()=>window.__audioProbe.ends)).toBe(1);
+    await expect(page.locator("#sbExternalStopStatus")).toContainText("unconfirmed");
+    await settings(page);await inventory(page,"Active audio nodes: 0");await expect(page.locator("#sbExternalStopStatus")).not.toHaveAttribute("hidden","");
+  });
+  test("same-folder credential change fences stale refresh and retains existing cache preferences",async({page})=>{
+    let release,oldRequests=0;const gate=new Promise(resolve=>{release=resolve;});
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files?*",async r=>{
+      const key=new URL(r.request().url()).searchParams.get("key");
+      if(key==="qa-old-key"){oldRequests++;await gate;try{await r.fulfill({json:{files:[{id:"qa-old",name:"Old.wav",mimeType:"audio/wav",modifiedTime:"v1"}]}});}catch(_){}}
+      else await r.fulfill({json:{files:[{id:"qa-new",name:"New.wav",mimeType:"audio/wav",modifiedTime:"v1"}]}});
+    });
+    try{
+      await page.goto("soundboard.html");await settings(page);await page.locator("#sbPreload").uncheck();
+      await page.locator("#sbApiKey").fill("qa-old-key");await page.locator("#sbFolder").fill("qa-test-folder");
+      await page.locator("#sbRefresh").click();await expect.poll(()=>oldRequests).toBe(1);
+      await page.locator("#sbApiKey").fill("qa-new-key");await page.locator("#sbRefresh").click();
+      await expect(page.locator("#sbPads")).toContainText("New");release();
+      await inventory(page,"Superseded Drive refreshes: 1");
+      await expect(page.locator("#sbPads")).not.toContainText("Old");
+      const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem(OMJN.scopedKey("soundboard.catalog.v1.drive:qa-test-folder"))));
+      expect(saved.categories[0].sounds[0].id).toBe("qa-new");expect(JSON.stringify(saved)).not.toContain("qa-old-key");
+    }finally{release();}
+  });
+
 });
