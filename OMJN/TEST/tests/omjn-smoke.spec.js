@@ -2040,6 +2040,73 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     const peaks=await page.evaluate(()=>window.__audioProbe.peaks);
     expect(peaks[0]).toBeGreaterThan(0.2);expect(peaks[1]).toBeLessThan(0.15);
   });
+  test("Stop All cancels pending audio even when a shared preload completes later",async({page})=>{
+    await watchAudio(page);
+    let release,requests=0;
+    const gate=new Promise(resolve=>{release=resolve;});
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"QA tone",url:"./qa-tone.wav",mimeType:"audio/wav",modifiedTime:"pending-v1"}]}]}}));
+    await page.route("**/qa-tone.wav",async r=>{requests++;await gate;await r.fulfill({contentType:"audio/wav",body:tone()});});
+    try{
+      await page.goto("soundboard.html");
+      await expect(page.locator("#sbPads")).toContainText("QA tone");
+      await expect.poll(()=>requests).toBe(1);
+      await settings(page);await page.locator("#sbSettingsClose").click();
+      await page.locator(".sbPad").filter({hasText:"QA tone"}).first().click();
+      await page.locator("#sbStopAll").click();
+      await page.locator("#sbStopAll").click();
+      release();
+      await settings(page);await check(page,"Verified playable cache: 1/1");await inventory(page,"Active audio nodes: 0");
+      expect(await page.evaluate(()=>window.__audioProbe.starts)).toBe(0);
+      await page.locator("#sbSettingsClose").click();
+      await play(page,1);
+      expect(requests).toBe(1);
+    }finally{release();}
+  });
+  test("Drive pagination deduplicates IDs and retains the previous complete catalog on a repeated token",async({page})=>{
+    const calls=[];
+    let bad=false;
+    const file=(id,name)=>({id,name,mimeType:"audio/wav",modifiedTime:"v1"});
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files?*",r=>{
+      const url=new URL(r.request().url()),token=url.searchParams.get("pageToken");
+      calls.push(token);
+      if(!token)return r.fulfill({json:{files:[file("qa-a","Alpha.wav")],nextPageToken:"page-2"}});
+      return r.fulfill({json:{files:[file("qa-a","Alpha.wav"),file("qa-b","Beta.wav")],...(bad?{nextPageToken:"page-2"}:{})}});
+    });
+    await page.goto("soundboard.html");await settings(page);
+    await page.locator("#sbPreload").uncheck();
+    await page.locator("#sbApiKey").fill("qa-test-key");await page.locator("#sbFolder").fill("qa-test-folder");
+    await page.locator("#sbRefresh").click();
+    await expect(page.locator("#sbStatus")).toContainText("Loaded 2 sound(s)");
+    await expect(page.locator(".sbPad")).toHaveCount(2);
+    expect(calls.slice(-2)).toEqual([null,"page-2"]);
+    bad=true;await page.locator("#sbRefresh").click();
+    await expect(page.locator("#sbStatus")).toContainText("retained current catalog");
+    await expect(page.locator(".sbPad")).toHaveCount(2);
+  });
+  test("legacy Drive audio remains unverified and is replaced only by a successful download",async({page})=>{
+    await watchAudio(page);
+    let offline=true,requests=0;
+    await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files?*",r=>r.fulfill({json:{files:[{id:"qa-legacy",name:"QA tone.wav",mimeType:"audio/wav",modifiedTime:"v1"}]}}));
+    await page.route("https://www.googleapis.com/drive/v3/files/qa-legacy?*",r=>{requests++;return offline?r.abort():r.fulfill({contentType:"audio/wav",body:tone(3000)});});
+    await page.goto("soundboard.html");await settings(page);
+    await page.locator("#sbPreload").uncheck();
+    await page.locator("#sbApiKey").fill("qa-test-key");await page.locator("#sbFolder").fill("qa-test-folder");
+    await page.locator("#sbRefresh").click();await expect(page.locator("#sbPads")).toContainText("QA tone");
+    await page.evaluate(async bytes=>{
+      const db=await new Promise((resolve,reject)=>{const req=indexedDB.open("omjn_soundboard",1);req.onupgradeneeded=()=>{if(!req.result.objectStoreNames.contains("files"))req.result.createObjectStore("files",{keyPath:"id"});};req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});
+      await new Promise((resolve,reject)=>{const tx=db.transaction("files","readwrite");tx.objectStore("files").put({id:"qa-legacy",modifiedTime:"v1",blob:new Blob([new Uint8Array(bytes)],{type:"audio/wav"})});tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error);});db.close();
+    },Array.from(tone()));
+    await page.locator("#sbSettingsClose").click();await play(page,1);
+    await expect(page.locator("#sbStatus")).toContainText("Legacy unverified audio fallback");
+    await settings(page);await check(page,"Verified playable cache: 0/1");await inventory(page,"Scoped records: 0");
+    offline=false;await page.locator("#sbSettingsClose").click();await play(page,2);
+    expect(requests).toBe(2);
+    const peaks=await page.evaluate(()=>window.__audioProbe.peaks);
+    expect(peaks[0]).toBeGreaterThan(0.2);expect(peaks[1]).toBeLessThan(0.15);
+    await settings(page);await check(page,"Verified playable cache: 1/1");await inventory(page,"Scoped records: 1");
+  });
   test("repeated real Web Audio playback releases source nodes and retains one decoded cache entry",async({page})=>{
     test.setTimeout(120000);
     await watchAudio(page);
