@@ -145,7 +145,7 @@ jobs:
           - browser: firefox
             os: ubuntu-24.04
           - browser: webkit
-            os: macos-15
+            os: ubuntu-24.04
     env:
       OMJN_BROWSER: ${{ matrix.browser }}
       OMJN_AUDIO_SOAK_CYCLES: 600
@@ -170,8 +170,8 @@ jobs:
       - name: Install browser (macOS)
         if: runner.os == 'macOS'
         run: npx playwright install ${{ matrix.browser }}
-      - name: Start real audio backend for Firefox
-        if: matrix.browser == 'firefox'
+      - name: Start real audio backend for Firefox and WebKit
+        if: matrix.browser == 'firefox' || matrix.browser == 'webkit'
         run: |
           sudo apt-get update
           sudo apt-get install -y pulseaudio pulseaudio-utils
@@ -182,6 +182,9 @@ jobs:
           pactl list short sinks
       - name: Validate scoped release tooling
         run: node --test scripts/release.test.cjs
+      - name: Verify native WebKit Blob persistence without application shims
+        if: matrix.browser == 'webkit'
+        run: node scripts/webkit-storage-probe.cjs
       - name: Run complete suite with 600 Viewer and 600 Soundboard cycles
         run: |
           mkdir -p test-results
