@@ -2008,6 +2008,74 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
       AudioNode.prototype.disconnect=function(...args){const result=disconnect.apply(this,args);if(this instanceof AudioBufferSourceNode)window.__audioProbe.disconnects++;return result;};
     });
   }
+  async function isolateLocalAudioMusicProviders(context){
+    const placeholder="<!doctype html><title>QA external music placeholder</title>";
+    for(const pattern of ["https://embed.music.apple.com/**","https://open.spotify.com/**"]){
+      await context.route(pattern,r=>r.fulfill({status:200,contentType:"text/html",body:placeholder}));
+    }
+  }
+  // Failure evidence only: do not substitute audio, synthesize activation or retry.
+  async function watchAudioActivation(page){
+    await page.addInitScript(()=>{
+      const events=[];
+      window.__omjnQaActivationEvents=events;
+      function record(kind,context,extra={}){
+        try{
+          events.push({kind,ms:Math.round(performance.now()),visibility:document.visibilityState,
+            focused:document.hasFocus(),active:navigator.userActivation?.isActive??null,
+            hasBeenActive:navigator.userActivation?.hasBeenActive??null,
+            state:context?.state??null,currentTime:context?.currentTime??null,...extra});
+          if(events.length>64)events.shift();
+        }catch(_){}
+      }
+      document.addEventListener("click",event=>{
+        if(event.target instanceof Element && event.target.closest("#sbEnableBtn")){
+          record("enable-click",null,{trusted:event.isTrusted});
+        }
+      },true);
+      const proto=(window.AudioContext||window.webkitAudioContext)?.prototype;
+      const descriptor=proto&&Object.getOwnPropertyDescriptor(proto,"resume");
+      if(typeof descriptor?.value!=="function"){record("resume-probe-unavailable");return;}
+      const nativeResume=descriptor.value,observed=new WeakSet();
+      try{
+        Object.defineProperty(proto,"resume",{...descriptor,value:function(...args){
+          const context=this;
+          try{
+            if(!observed.has(context)){
+              observed.add(context);
+              context.addEventListener("statechange",()=>record("statechange",context));
+            }
+          }catch(_){}
+          record("resume-call",context);
+          let result;
+          try{result=Reflect.apply(nativeResume,context,args);}
+          catch(error){record("resume-throw",context,{errorName:error?.name});throw error;}
+          // Observe settlement; preserve the exact original native promise.
+          try{result.then(()=>record("resume-resolved",context),
+            error=>record("resume-rejected",context,{errorName:error?.name}));}catch(_){}
+          return result;
+        }});
+        record("resume-probe-installed");
+      }catch(_){record("resume-probe-unavailable");}
+    });
+  }
+  async function settingsWithActivationEvidence(page,testInfo){
+    let passed=false;
+    try{await settings(page);passed=true;}
+    finally{
+      try{
+        const evidence=await page.evaluate(()=>{
+          const overlay=document.getElementById("sbEnable");
+          return {events:window.__omjnQaActivationEvents||[],
+            overlayAriaHidden:overlay?.getAttribute("aria-hidden")??null,
+            overlayDisplay:overlay?getComputedStyle(overlay).display:null};
+        });
+        const body=JSON.stringify({settingsOpened:passed,...evidence},null,2);
+        await testInfo.attach("qa-audio-activation",{body,contentType:"application/json"});
+        if(!passed)console.log("QA audio activation evidence: "+body);
+      }catch(_){/* Diagnostics must never replace the original test result. */}
+    }
+  }
   async function settings(page){await require("./omjn-test-helpers").openSoundboardSettings(page);}
   async function check(page,expected){
     await expect.poll(async()=>{await page.locator("#sbCheckOffline").click();await expect(page.locator("#sbCheckOffline")).toBeEnabled();return page.locator("#sbOfflineStatus").textContent();}).toContain(expected);
@@ -2227,12 +2295,14 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     expect(peaks[0]).toBeGreaterThan(0.2);expect(peaks[1]).toBeLessThan(0.15);
     await settings(page);await check(page,"Verified playable cache: 1/1");await inventory(page,"Scoped records: 1");
   });
-  test("intentional layering has a bounded active-source count and Stop All releases every node",async({page})=>{
+  test("intentional layering has a bounded active-source count and Stop All releases every node",async({page,context},testInfo)=>{
+    await isolateLocalAudioMusicProviders(context);
+    await watchAudioActivation(page);
     await watchAudio(page);
     await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"QA tone",url:"./qa-long.wav",mimeType:"audio/wav",modifiedTime:"layer-limit-v1"}]}]}}));
     await page.route("**/qa-long.wav",r=>r.fulfill({contentType:"audio/wav",body:tone(200,80000)}));
     await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("QA tone");
-    await settings(page);await check(page,"Verified playable cache: 1/1");
+    await settingsWithActivationEvidence(page,testInfo);await check(page,"Verified playable cache: 1/1");
     await page.locator("#sbStopFade").selectOption("0");await page.locator("#sbSettingsClose").click();
     await page.locator("#sbRepeatClickLayerToggle").check();
     const pad=page.locator(".sbPad").filter({hasText:"QA tone"}).first();
@@ -2244,7 +2314,7 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     await page.locator("#sbStopAll").click();
     await expect.poll(()=>page.evaluate(()=>window.__audioProbe.ends)).toBe(32);
     await expect.poll(()=>page.evaluate(()=>window.__audioProbe.disconnects)).toBe(32);
-    await settings(page);await inventory(page,"Active audio nodes: 0");
+    await settingsWithActivationEvidence(page,testInfo);await inventory(page,"Active audio nodes: 0");
   });
   test("repeated real Web Audio playback releases source nodes and retains one decoded cache entry",async({page})=>{
     test.setTimeout(120000);
@@ -2363,7 +2433,9 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     }finally{release();}
   });
 
-  test("local positional bindings remain reserved after reordering and legacy ambiguity survives reload",async({page})=>{
+  test("local positional bindings remain reserved after reordering and legacy ambiguity survives reload",async({page,context},testInfo)=>{
+    await isolateLocalAudioMusicProviders(context);
+    await watchAudioActivation(page);
     let reversed=false;
     await page.addInitScript(()=>{
       const p="omjn.test.soundboard.";
@@ -2379,14 +2451,14 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     await expect(page.locator(".sbHotkey")).toHaveCount(0);
     await page.reload();await expect(page.locator("#sbPads")).toContainText("Alpha");
     await expect(page.locator(".sbHotkey")).toHaveCount(0);
-    await settings(page);await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys: 1");
+    await settingsWithActivationEvidence(page,testInfo);await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys: 1");
     await page.locator("#sbSettingsClose").click();
     const a=page.locator(".sbPadWrap").filter({hasText:"Alpha"});
     await a.locator(".sbPinSelect").selectOption("1");
     await expect(a.locator(".sbHotkey")).toHaveText("1");
     reversed=true;await page.reload();await expect(page.locator("#sbPads")).toContainText("Beta");
     await expect(page.locator(".sbHotkey")).toHaveCount(0);
-    await settings(page);await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys: 1");
+    await settingsWithActivationEvidence(page,testInfo);await expect(page.locator("#sbHotkeyStatus")).toContainText("Reserved unavailable keys: 1");
     const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem(OMJN.scopedKey("soundboard.pins.v1"))));
     expect(saved["1"]).toBe("local_0_0");
   });
