@@ -784,6 +784,14 @@ setBgColor: document.getElementById("setBgColor"),
     if(!specialInsertMenuState) return;
     specialInsertMenuState = null;
     if(rerender) render();
+    else if(els.queue){
+      // A dialog can open without rebuilding the queue. Do not leave a live
+      // stale menu behind it, or require a second click to reopen it on Cancel.
+      for(const root of els.queue.querySelectorAll("[data-special-menu-root]")){
+        root.querySelector(":scope > .qSpecialMenu")?.remove();
+        root.querySelector(':scope > button[aria-expanded="true"]')?.setAttribute("aria-expanded", "false");
+      }
+    }
   }
 
   function isSponsorAdSlotsEnabled(){

@@ -6085,3 +6085,36 @@ body[data-workspace-theme] :is(.settingsValueControl,.sbSearch,.sbSplitHandle):f
   body[data-workspace-theme] :is(.omjnRefreshPrompt,.omjnLastCallPrompt,.sbPadActiveFrame){transition:none;}
   body[data-workspace-theme] .sbPad.playing .sbPadActiveLine{animation:none;}
 }
+
+/* A1-L.1 / A0-R01: reserve the open V2 special menu's space in its own row.
+   An absolute popover can overlap a neighboring row or escape a queue scroller.
+   Keep the actual trigger, eligibility, insert context and native handlers. */
+.operatorPage #queue .qSpecialMenuWrap:has(> .qSpecialMenu){
+  display:flex;
+  flex:1 1 100%;
+  flex-direction:column;
+  align-items:flex-start;
+  gap:6px;
+  min-width:0;
+  max-width:100%;
+}
+.operatorPage #queue .qSpecialMenuWrap > .qSpecialMenu{
+  position:static;
+  width:100%;
+  min-width:0;
+  max-width:100%;
+  z-index:auto;
+  overflow-wrap:anywhere;
+}
+.operatorPage #queue .qSpecialMenuPositions{
+  grid-template-columns:repeat(auto-fit, minmax(min(100%, 5.5rem), 1fr));
+}
+.operatorPage #queue .qSpecialMenuTypes{
+  grid-template-columns:minmax(0, 1fr);
+}
+.operatorPage #queue .qActions .qSpecialMenu .btn{
+  width:100%;
+  min-width:0;
+  white-space:normal;
+  overflow-wrap:anywhere;
+}
