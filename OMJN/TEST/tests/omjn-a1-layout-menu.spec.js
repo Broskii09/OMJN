@@ -29,13 +29,13 @@ async function verifyOpenMenu(page, row, name, testInfo){
   await expect(menu).toBeVisible();
   await menu.getByRole("button", {name:"Intermission", exact:true}).scrollIntoViewIfNeeded();
   const geometry = await menuGeometry(row);
+  await testInfo.attach(name + "-geometry", {body:JSON.stringify(geometry,null,2),contentType:"application/json"});
+  await testInfo.attach(name + "-viewport", {body:await page.screenshot(),contentType:"image/png"});
   expect(geometry.position).toBe("static");
   expect(geometry.menu.left).toBeGreaterThanOrEqual(geometry.row.left - 1);
   expect(geometry.menu.right).toBeLessThanOrEqual(geometry.row.right + 1);
   expect(geometry.menu.bottom).toBeLessThanOrEqual(geometry.row.bottom + 1);
   if(geometry.neighbor) expect(geometry.menu.bottom).toBeLessThanOrEqual(geometry.neighbor.top + 1);
-  await testInfo.attach(name + "-geometry", {body:JSON.stringify(geometry,null,2),contentType:"application/json"});
-  await testInfo.attach(name + "-viewport", {body:await page.screenshot(),contentType:"image/png"});
   await menu.getByRole("button", {name:"Intermission", exact:true}).click();
   await expect(page.locator("#intermissionModal")).toBeVisible();
   await expect(menu).toHaveCount(0);
@@ -62,10 +62,17 @@ for(const viewport of [{width:1440,height:900},{width:1536,height:500},{width:39
     await trigger.click();
     const menu=row.locator(".qSpecialMenu");
     await expect(menu.getByRole("button",{name:"Intermission",exact:true})).toBeDisabled();
-    await menu.getByRole("button",{name:"Before",exact:true}).click();
-    await expect(menu.getByRole("button",{name:"Before",exact:true})).toHaveAttribute("aria-pressed","true");
-    await menu.getByRole("button",{name:"After",exact:true}).click();
-    await expect(menu.getByRole("button",{name:"After",exact:true})).toHaveAttribute("aria-pressed","true");
+    // The existing CSS-generated selected-state checkmark contributes to the
+    // accessible name in Playwright. Match only the intended direction, with
+    // or without that decorative prefix; assert the actual pressed state.
+    const before=menu.getByRole("button",{name:/^(?:✓\s*)?Before$/});
+    const after=menu.getByRole("button",{name:/^(?:✓\s*)?After$/});
+    await before.click();
+    await expect(before).toHaveAttribute("aria-pressed","true");
+    await expect(after).toHaveAttribute("aria-pressed","false");
+    await after.click();
+    await expect(after).toHaveAttribute("aria-pressed","true");
+    await expect(before).toHaveAttribute("aria-pressed","false");
     await verifyOpenMenu(page,row,"active",testInfo);
     await expect(trigger).toHaveAttribute("aria-expanded","false");
     await trigger.click();
