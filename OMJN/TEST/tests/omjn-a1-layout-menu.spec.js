@@ -62,11 +62,9 @@ for(const viewport of [{width:1440,height:900},{width:1536,height:500},{width:39
     await trigger.click();
     const menu=row.locator(".qSpecialMenu");
     await expect(menu.getByRole("button",{name:"Intermission",exact:true})).toBeDisabled();
-    // The existing CSS-generated selected-state checkmark contributes to the
-    // accessible name in Playwright. Match only the intended direction, with
-    // or without that decorative prefix; assert the actual pressed state.
-    const before=menu.getByRole("button",{name:/^(?:✓\s*)?Before$/});
-    const after=menu.getByRole("button",{name:/^(?:✓\s*)?After$/});
+    // Keep accessible labels exact and unchanged by the selected highlight.
+    const before=menu.getByRole("button",{name:"Before",exact:true});
+    const after=menu.getByRole("button",{name:"After",exact:true});
     await before.click();
     await expect(before).toHaveAttribute("aria-pressed","true");
     await expect(after).toHaveAttribute("aria-pressed","false");
