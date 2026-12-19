@@ -1,4 +1,4 @@
-const { test, expect } = require("@playwright/test");
+const { test, expect } = require("./omjn-browser-fixtures");
 const {
   addAllStarJamAfterFirstOpenSlot,
   addAllStarJamAtQueueEnd,
@@ -283,4 +283,162 @@ test.describe("OMJN TEST special slots", () => {
     expect(pageErrors).toEqual([]);
   });
 
+});
+
+
+test.describe("OMJN Phase 3F Viewer media generation fencing",()=>{
+  async function setup(page,video64){
+    await page.goto("operator.html");await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    const fixture=await page.evaluate(async video64=>{
+      const s=OMJN.defaultState();s.showTitle="Viewer fencing fixture";s.operatorPrefs.enableSponsorAdSlots=true;
+      const c=document.createElement("canvas");c.width=4;c.height=4;const x=c.getContext("2d");
+      for(const [id,color] of [["qa-first","#ff0000"],["qa-second","#0000ff"]]){
+        x.fillStyle=color;x.fillRect(0,0,4,4);await OMJN.putAsset(id,await new Promise(resolve=>c.toBlob(resolve,"image/png")));
+      }
+      const ad=(id)=>({id,displayName:id,slotTypeId:"ad_graphic",status:"QUEUED",ad:{kind:"graphic",source:"upload",assetId:id}});
+      s.queue=[ad("qa-first"),ad("qa-second")];
+      if(video64){
+        await OMJN.putAsset("qa-clip",new Blob([Uint8Array.from(atob(video64),c=>c.charCodeAt(0))],{type:"video/webm"}));
+        s.queue=[{id:"qa-clip",displayName:"Playable clip",slotTypeId:"ad_video",status:"QUEUED",ad:{kind:"video",source:"upload",assetId:"qa-clip",audioOn:false}}];
+      }
+      return s;
+    },video64||null);
+    await page.locator("#importFile").setInputFiles({name:"fixture.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(fixture))});
+    await expect.poll(()=>page.evaluate(()=>OMJN.loadState().showTitle)).toBe(fixture.showTitle);
+  }
+  test("late uploaded ad lookup cannot overwrite the next advertisement",async({page,context})=>{
+    await setup(page);const errors=[];const viewer=await openViewerPage(context,errors);
+    await viewer.evaluate(()=>{
+      const get=OMJN.getAsset;OMJN.getAsset=async id=>{
+        const blob=await get(id);
+        if(id==="qa-first")return new Promise(resolve=>{window.__releaseOldAd=()=>resolve(blob);});
+        return blob;
+      };
+    });
+    await startNextPerformer(page);await expect.poll(()=>viewer.evaluate(()=>typeof window.__releaseOldAd)).toBe("function");
+    await endCurrentToSplash(page);await expect(viewer.locator("#adLayer")).toBeHidden();
+    await startNextPerformer(page);
+    await expect.poll(()=>viewer.locator("#adImg").evaluate(img=>img.complete&&img.naturalWidth===4)).toBe(true);
+    const latest=await viewer.locator("#adImg").getAttribute("src");
+    expect(latest).toMatch(/^blob:/);
+    await viewer.evaluate(async()=>{window.__releaseOldAd();await new Promise(r=>setTimeout(r,0));});
+    expect(await viewer.locator("#adImg").getAttribute("src")).toBe(latest);
+    expect(await viewer.locator("#adImg").evaluate(img=>{const c=document.createElement("canvas");c.width=c.height=4;const x=c.getContext("2d");x.drawImage(img,0,0);return [...x.getImageData(0,0,1,1).data];})).toEqual([0,0,255,255]);
+    await endCurrentToSplash(page);await expect(viewer.locator("#adLayer")).toBeHidden();expect(errors).toEqual([]);
+  });
+  test("unrelated canonical revisions do not reload or restart the currently playing video",async({page,context})=>{
+    await setup(page,"GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAO3EU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEjTbuMU6uEHFO7a1OsggOh7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjEuNy4xMDNXQYxMYXZmNjEuNy4xMDNEiYhAn0AAAAAAABZUrmvIrgEAAAAAAAA/14EBc8WIDU+5lKdpll+cgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QF9eEA4JCwgSC6gSCagQJVsIRVuYEBElTDZ/tzc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYxLjcuMTAzc3PWY8CLY8WIDU+5lKdpll9nyKFFo4dFTkNPREVSRIeUTGF2YzYxLjE5LjEwMSBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAyLjAwMDAwMDAwMAAfQ7Z1QfjngQCjvoEAAIAQAwCdASogACAAAEcIhYWIhYSIAgICdaoD+AP6AghZDL0A/v1u8//jmTcwxP+Obf/xYTwOKMj/8VEAo5WBAGQAsQEAARAQABgAGFgv9AAIcACjlYEAyACxAQABEBAAGAAYWC/0AAhwAKOVgQEsALEBAAEQEAAYABhYL/QACHAAo5WBAZAAsQEAARAQABgAGFgv9AAIcACjlYEB9ACxAQABEBAAGAAYWC/0AAhwAKOVgQJYALEBAAEQEAAYABhYL/QACHAAo5WBArwAsQEAARAQFGAAYWC/0AAhwACjlYEDIACxAQABEBAAGAAYWC/0AAhwAKOVgQOEALEBAAEQEAAYABhYL/QACHAAo5WBA+gAsQEAARAQABgAGFgv9AAIcACjlYEETACxAQABEBAAGAAYWC/0AAhwAKOVgQSwALEBAAEQEAAYABhYL/QACHAAo5WBBRQAsQEAARAQABgAGFgv9AAIcACjlYEFeACxAQABEBAAGAAYWC/0AAhwAKOVgQXcALEBAAEQEAAYABhYL/QACHAAo5WBBkAAsQEAARAQABgAGFgv9AAIcACjlYEGpACxAQABEBAAGAAYWC/0AAhwAKOVgQcIALEBAAEQEBRgAGFgv9AAIcAAo5WBB2wAsQEAARAQABgAGFgv9AAIcAAcU7trkbuPs4EAt4r3gQHxggGj8IED");const errors=[];const viewer=await openViewerPage(context,errors);
+    await viewer.evaluate(()=>{
+      const get=OMJN.getAsset,play=HTMLMediaElement.prototype.play;
+      window.__adReads=0;window.__adPlays=0;
+      OMJN.getAsset=async id=>{if(id==="qa-clip")window.__adReads++;return get(id);};
+      HTMLMediaElement.prototype.play=function(...args){if(this.id==="adVideo")window.__adPlays++;return play.apply(this,args);};
+    });
+    await startNextPerformer(page);
+    await expect.poll(()=>viewer.locator("#adVideo").evaluate(el=>el.videoWidth)).toBe(32);
+    const original=await viewer.locator("#adVideo").getAttribute("src");
+    // Canonical publication is the same transport as a normal unrelated edit.
+    const rev=await page.evaluate(()=>{const s=OMJN.loadState();s.showTitle="Unrelated revision";if(!OMJN.publish(s))throw Error("publish failed");return s.stateRevision;});
+    await expect.poll(()=>viewer.evaluate(()=>OMJN.getSyncStatus().revision)).toBe(rev);
+    expect(await viewer.locator("#adVideo").getAttribute("src")).toBe(original);
+    expect(await viewer.evaluate(()=>[window.__adReads,window.__adPlays])).toEqual([1,1]);
+    expect(errors).toEqual([]);
+  });
+});
+
+test.describe("OMJN Phase 3F sponsor rendering generation",()=>{
+  test("late sponsor upload cannot replace newer sponsor or reappear after disable",async({page,context})=>{
+    await page.goto("operator.html");
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    await page.evaluate(async()=>{
+      const c=document.createElement("canvas");c.width=c.height=4;const x=c.getContext("2d");
+      for(const [id,color] of [["qa-sponsor-old","#ff0000"],["qa-sponsor-new","#0000ff"]]){
+        x.fillStyle=color;x.fillRect(0,0,4,4);await OMJN.putAsset(id,await new Promise(r=>c.toBlob(r,"image/png")));
+      }
+    });
+    const viewer=await context.newPage();await viewer.goto("viewer.html");
+    await viewer.evaluate(()=>{
+      const get=OMJN.getAsset;window.__sponsorReleases=[];
+      OMJN.getAsset=async id=>{const blob=await get(id);if(id==="qa-sponsor-old")return new Promise(resolve=>window.__sponsorReleases.push(()=>resolve(blob)));return blob;};
+    });
+    const configure=(id,enabled)=>page.evaluate(({id,enabled})=>{
+      const s=OMJN.loadState();Object.assign(s.viewerPrefs.sponsorBug,{enabled,showLiveOnly:false,sourceType:"upload",uploadAssetId:id,url:""});
+      if(!OMJN.publish(s))throw Error("publish");
+    },{id,enabled});
+    await configure("qa-sponsor-old",true);await expect.poll(()=>viewer.evaluate(()=>window.__sponsorReleases.length)).toBe(1);
+    await configure("qa-sponsor-new",true);await expect(viewer.locator("#sponsorLayer")).toBeVisible();
+    await expect.poll(()=>viewer.locator("#sponsorImg").evaluate(img=>img.naturalWidth)).toBe(4);
+    const latest=await viewer.locator("#sponsorImg").getAttribute("src");
+    await viewer.evaluate(async()=>{window.__sponsorReleases[0]();await new Promise(r=>setTimeout(r,0));});
+    expect(await viewer.locator("#sponsorImg").getAttribute("src")).toBe(latest);
+    await configure("qa-sponsor-old",true);await expect.poll(()=>viewer.evaluate(()=>window.__sponsorReleases.length)).toBe(2);
+    await configure("qa-sponsor-old",false);await expect(viewer.locator("#sponsorLayer")).toBeHidden();
+    await viewer.evaluate(async()=>{window.__sponsorReleases[1]();await new Promise(r=>setTimeout(r,0));});
+    await expect(viewer.locator("#sponsorLayer")).toBeHidden();
+  });
+});
+
+
+test.describe("OMJN Phase 3F sponsor URL and layout continuity",()=>{
+  test("layout-only sponsor update preserves decoded image; Crowd Prompt suppression can recover",async({page,context})=>{
+    await page.goto("operator.html");await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    await page.evaluate(async()=>{
+      const c=document.createElement("canvas");c.width=c.height=4;const x=c.getContext("2d");x.fillStyle="blue";x.fillRect(0,0,4,4);
+      await OMJN.putAsset("qa-sponsor-layout",await new Promise(r=>c.toBlob(r,"image/png")));
+    });
+    const viewer=await context.newPage();await viewer.goto("viewer.html");
+    await viewer.evaluate(()=>{const get=OMJN.getAsset;window.__sponsorReads=0;OMJN.getAsset=async id=>{if(id==="qa-sponsor-layout")window.__sponsorReads++;return get(id);};});
+    const configure=(action)=>page.evaluate(action=>{
+      const s=OMJN.loadState();
+      Object.assign(s.viewerPrefs.sponsorBug,{enabled:true,showLiveOnly:false,sourceType:"upload",uploadAssetId:"qa-sponsor-layout",url:""});
+      if(action==="layout")s.viewerPrefs.sponsorBug.opacity=0.5;
+      if(action==="crowd")s.viewerPrefs.crowdPrompts.enabled=true;
+      if(action==="clear")s.viewerPrefs.crowdPrompts.enabled=false;
+      if(!OMJN.publish(s))throw Error("publish");
+    },action);
+    await configure("initial");await expect(viewer.locator("#sponsorLayer")).toBeVisible();
+    const src=await viewer.locator("#sponsorImg").getAttribute("src");
+    await configure("layout");await expect(viewer.locator("#sponsorBug")).toHaveCSS("opacity","0.5");
+    expect(await viewer.locator("#sponsorImg").getAttribute("src")).toBe(src);
+    expect(await viewer.evaluate(()=>window.__sponsorReads)).toBe(1);
+    await configure("crowd");await expect(viewer.locator("#sponsorLayer")).toBeHidden();
+    await configure("clear");await expect(viewer.locator("#sponsorLayer")).toBeVisible();
+    expect(await viewer.evaluate(()=>window.__sponsorReads)).toBe(2);
+  });
+});
+
+
+test("repeated Viewer sponsor transitions release object URLs",async({page,context})=>{
+  test.setTimeout(120000);
+  await page.goto("operator.html");await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+  await page.evaluate(async()=>{
+    const c=document.createElement("canvas");c.width=c.height=4;const x=c.getContext("2d");x.fillStyle="blue";x.fillRect(0,0,4,4);
+    await OMJN.putAsset("qa-soak-image",await new Promise(r=>c.toBlob(r,"image/png")));
+  });
+  const viewer=await context.newPage();
+  await viewer.addInitScript(()=>{
+    const create=URL.createObjectURL.bind(URL),revoke=URL.revokeObjectURL.bind(URL);
+    window.__urlProbe={created:0,revoked:0,live:new Set()};
+    URL.createObjectURL=blob=>{const url=create(blob);window.__urlProbe.created++;window.__urlProbe.live.add(url);return url;};
+    URL.revokeObjectURL=url=>{if(window.__urlProbe.live.delete(url))window.__urlProbe.revoked++;return revoke(url);};
+  });
+  await viewer.goto("viewer.html");
+  const cycles=Number(process.env.OMJN_VIEWER_SOAK_CYCLES||24);
+  test.setTimeout(Math.max(120000,cycles*4000));
+  for(let i=0;i<cycles;i++){
+    await page.evaluate(i=>{
+      const s=OMJN.loadState();
+      Object.assign(s.viewerPrefs.sponsorBug,{enabled:true,showLiveOnly:false,sourceType:"upload",uploadAssetId:"qa-soak-image",url:"",opacity:i%2?0.5:1});
+      if(!OMJN.publish(s))throw Error("publish");
+    },i);
+    await expect(viewer.locator("#sponsorLayer")).toBeVisible();
+    await page.evaluate(()=>{
+      const s=OMJN.loadState();s.viewerPrefs.sponsorBug.enabled=false;
+      if(!OMJN.publish(s))throw Error("publish");
+    });
+    await expect(viewer.locator("#sponsorLayer")).toBeHidden();
+    await expect.poll(()=>viewer.evaluate(()=>window.__urlProbe.live.size)).toBe(0);
+  }
+  const probe=await viewer.evaluate(()=>({created:window.__urlProbe.created,revoked:window.__urlProbe.revoked,live:window.__urlProbe.live.size}));
+  expect(probe.created).toBe(cycles);expect(probe.revoked).toBe(cycles);expect(probe.live).toBe(0);
 });

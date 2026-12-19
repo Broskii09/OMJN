@@ -8,7 +8,7 @@ module.exports = {
   workers: 1,
   use: {
     baseURL,
-    browserName: "chromium",
+    browserName: process.env.OMJN_BROWSER || "chromium",
     // Last Call fixtures use Central Time, including April daylight saving time.
     timezoneId: "America/Chicago",
     trace: "retain-on-failure",

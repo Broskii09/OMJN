@@ -130,3 +130,72 @@ jobs:
           path: OMJN/TEST/test-results/
           if-no-files-found: ignore
           retention-days: 30
+
+  compatibility:
+    name: Extended compatibility (${{ matrix.browser }})
+    if: github.repository == 'Broskii09/OMJN' && (github.ref == 'refs/heads/omjn-phase3-state-reliability' || github.head_ref == 'omjn-phase3-state-reliability')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: chromium
+            os: ubuntu-24.04
+          - browser: firefox
+            os: ubuntu-24.04
+          - browser: webkit
+            os: ubuntu-24.04
+    env:
+      OMJN_BROWSER: ${{ matrix.browser }}
+      OMJN_AUDIO_SOAK_CYCLES: 600
+      OMJN_VIEWER_SOAK_CYCLES: 600
+      PLAYWRIGHT_HTML_OPEN: never
+    defaults:
+      run:
+        working-directory: OMJN/TEST
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: OMJN/TEST/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Install browser and system dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      - name: Install browser (macOS)
+        if: runner.os == 'macOS'
+        run: npx playwright install ${{ matrix.browser }}
+      - name: Start real audio backend for Firefox and WebKit
+        if: matrix.browser == 'firefox' || matrix.browser == 'webkit'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl info
+          pactl load-module module-null-sink sink_name=omjn_ci
+          pactl set-default-sink omjn_ci
+          pactl list short sinks
+      - name: Validate scoped release tooling
+        run: node --test scripts/release.test.cjs
+      - name: Verify native WebKit Blob persistence without application shims
+        if: matrix.browser == 'webkit'
+        run: node scripts/webkit-storage-probe.cjs
+      - name: Run complete suite with 600 Viewer and 600 Soundboard cycles
+        run: |
+          mkdir -p test-results
+          set -o pipefail
+          npm run test:smoke:all -- --reporter=list,html 2>&1 | tee test-results/compatibility.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: omjn-compatibility-${{ matrix.browser }}-${{ github.run_id }}
+          path: |
+            OMJN/TEST/playwright-report/
+            OMJN/TEST/test-results/
+          if-no-files-found: warn
+          retention-days: 30
