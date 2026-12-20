@@ -6105,8 +6105,8 @@ body[data-workspace-theme] :is(.settingsValueControl,.sbSearch,.sbSplitHandle):f
 
 /* A1-L: one protected Operator shell. Sizes are provisional until native
    candidate measurements; Viewer and Soundboard layouts are not affected. */
-body.operatorPage{height:auto;overflow:visible;--row-min:46px;--row-pad:5px;--row-control:32px;}
-body.operatorPage[data-workspace-density="compact"]{--row-min:38px;--row-pad:3px;--row-control:28px;}
+body.operatorPage{height:auto;overflow:visible;--row-min:46px;--row-pad:3px;--row-control:32px;}
+body.operatorPage[data-workspace-density="compact"]{--row-min:38px;--row-pad:2px;--row-control:28px;}
 body.operatorPage[data-workspace-density="spacious"]{--row-min:58px;--row-pad:9px;--row-control:40px;}
 .operatorPage .container.operatorWorkspace{
   display:flex;flex-direction:column;width:100%;height:auto;min-height:100dvh;max-width:100%;
@@ -6117,7 +6117,7 @@ body.operatorPage[data-workspace-scroll="panels"] .container.operatorWorkspace{h
 body.operatorPage.modalOpen{overflow:hidden;}
 html:has(> body.operatorPage[data-workspace-scroll="document"]){scroll-padding-top:var(--operator-scroll-padding,0px);}
 .operatorPage .operatorWorkspaceHeader,.operatorPage .operatorTransport{flex:0 0 auto;min-width:0;overflow:visible;padding:8px 10px;}
-.operatorPage .operatorWorkspaceHeader .operatorHeaderPrimary{align-items:center;gap:8px;flex-wrap:wrap;}
+.operatorPage .operatorWorkspaceHeader .operatorHeaderPrimary{flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap;}
 .operatorPage .operatorWorkspaceHeader .operatorHeaderTitle{font-family:var(--ws-display,var(--font));font-size:16px;margin:0;}
 .operatorPage .operatorWorkspaceHeader .showTitleField{flex:1 1 190px;max-width:380px;gap:2px;}
 .operatorPage .operatorWorkspaceHeader .showTitleField input{padding:6px 8px;}
@@ -6183,7 +6183,7 @@ body.operatorPage[data-workspace-scroll="panels"] .operatorWorkspaceBody .rightG
   min-height:var(--row-min);padding:var(--row-pad);gap:5px;flex:0 0 auto;
 }
 .operatorPage #queue .queueItem:not(.isEditing) .dragHandle{width:30px;min-width:30px;border-radius:6px;}
-.operatorPage #queue .queueItem:not(.isEditing) .qMoveColumn{min-width:0;gap:3px;}
+.operatorPage #queue .queueItem:not(.isEditing) .qMoveColumn{min-width:0;gap:2px;}
 .operatorPage #queue .queueItem:not(.isEditing) .qMoveColumn .btn{min-height:18px !important;}
 .operatorPage #queue .queueItem:not(.isEditing) .qDeleteColumn .btn{padding:0 4px !important;}
 .operatorPage #queue .queueItem:not(.isEditing) .qMain{gap:4px;}
@@ -6279,4 +6279,46 @@ body.operatorPage[data-workspace-last-call-sticky="true"] .operatorWorkspace > #
 }
 @media(pointer:coarse){
   .operatorPage :is(#operatorRefreshDock > .omjnRefreshPrompt,#lastCallPrompt) .omjnRefreshPromptActions .btn{min-height:44px;}
+}
+
+
+/* A1-L measured refinement: prior native WebKit evidence shows 83px
+   populated rows at 1440, 153px at 960, and a 295px transport offset
+   at 960. Keep every label/control and let long content grow; these
+   measurements inform provisional spacing, not a frozen height limit. */
+.operatorPage .operatorTransport{padding:6px 8px;gap:4px;}
+.operatorPage .operatorTransport .liveControlPanel{gap:4px;}
+.operatorPage .operatorTransport .statusBannerInline{padding:2px 4px;}
+.operatorPage .operatorTransport .timerReadoutBlock{padding:3px 7px;}
+.operatorPage .operatorTransport .timerReadoutHead{gap:4px;}
+.operatorPage .operatorTransport .timerSub,.operatorPage .operatorTransport #timerHint{line-height:1.2;}
+.operatorPage .operatorTransport .timerBig{font-size:clamp(21px,2vw,31px);line-height:1.08;}
+.operatorPage #queue .queueItem:not(.isEditing) .qBar{padding:2px 4px;gap:2px;}
+.operatorPage #queue .queueItem:not(.isEditing) .qEta{min-height:0;line-height:1.2;}
+.operatorPage #queue .queueItem:not(.isEditing) .qRole{letter-spacing:.045em;}
+.operatorPage #queue .queueItem:not(.isEditing) .qPill{line-height:1.2;}
+.operatorPage #queue .queueItem:not(.isEditing) .qActionAddPerformer{flex:1 1 116px;}
+/* Never collapse the compact V2 trigger to an almost invisible ellipsis. */
+.operatorPage #queue .queueItem:not(.isEditing) .qBlankSpecialTrigger{
+  min-width:min(100%,68px);padding-inline:8px !important;
+}
+.operatorPage #queue .queueItem:not(.isEditing) .qSpecialMenuWrap:not(:has(> .qSpecialMenu)){
+  flex:0 0 auto;max-width:100%;
+}
+@container omjn-queue (min-width:780px){
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qMain{
+    grid-template-columns:minmax(0,1.05fr) minmax(0,1.35fr) minmax(0,1.65fr);
+  }
+  .operatorPage #queue .queueItem:not(.isEditing) .qActions .btn{padding:4px 5px;}
+}
+@container omjn-queue (min-width:500px) and (max-width:779px){
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qMain{
+    display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);align-items:center;
+  }
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qNameRow{grid-column:1;grid-row:1;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qMeta{grid-column:1;grid-row:2;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qBar{grid-column:2;grid-row:1 / span 2;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qActions{grid-column:1 / -1;grid-row:3;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qNotesSub{grid-column:1 / -1;grid-row:4;}
+  .operatorPage #queue .paperSlotEmpty:not(.isEditing) .qMain{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);align-items:center;}
 }

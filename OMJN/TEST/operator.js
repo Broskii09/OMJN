@@ -4356,7 +4356,7 @@ function escapeHtml(s){
     const trigger = document.createElement("button");
     trigger.type = "button";
     trigger.className = `btn tiny ${opts.compact ? "qBlankSpecialTrigger" : "qActionInsertSpecial"}`;
-    trigger.textContent = opts.compact ? "⋯" : "Insert Special";
+    trigger.textContent = opts.compact ? "Special" : "Insert Special";
     trigger.title = opts.compact
       ? "Insert a special slot after this open slot"
       : "Insert a special slot before or after this row";
@@ -6589,6 +6589,13 @@ function renderKPIs(nowMs = Date.now()){
     }
   }
 
+  // A UI tick must not replace the text node of a native command target
+  // when its meaning is unchanged. In particular, a WebKit down/up can
+  // straddle the 250ms tick. This changes presentation only, not commands.
+  function setOperatorControlText(el, text){
+    if(el && el.textContent !== text) el.textContent = text;
+  }
+
   function renderLiveControls(){
     const cur = OMJN.computeCurrent(state);
     const liveish = !!cur && (state.phase === "LIVE" || state.phase === "PAUSED");
@@ -6604,7 +6611,7 @@ function renderKPIs(nowMs = Date.now()){
         pauseWrap.classList.toggle("isPaused", paused);
         pauseWrap.classList.toggle("isDisabled", !timedLive);
       }
-      if(els.btnPauseResumeLabel) els.btnPauseResumeLabel.textContent = paused ? "Resume" : "Pause";
+      setOperatorControlText(els.btnPauseResumeLabel, paused ? "Resume" : "Pause");
       els.btnPauseResume.classList.toggle("isPaused", paused);
       els.btnPauseResume.classList.toggle("isDisabled", !timedLive);
       els.btnPauseResume.disabled = !timedLive;
@@ -6622,7 +6629,7 @@ function renderKPIs(nowMs = Date.now()){
         viewerWrap.classList.toggle("isPaused", showViewerTimer);
         viewerWrap.classList.remove("isDisabled");
       }
-      els.btnViewerTimerToggle.textContent = showViewerTimer ? "Hide Viewer Timer" : "Show Viewer Timer";
+      setOperatorControlText(els.btnViewerTimerToggle, showViewerTimer ? "Hide Viewer Timer" : "Show Viewer Timer");
       els.btnViewerTimerToggle.classList.toggle("isPaused", showViewerTimer);
       els.btnViewerTimerToggle.classList.remove("isDisabled");
       els.btnViewerTimerToggle.disabled = false;
@@ -8537,7 +8544,7 @@ function start(){
     detail.hidden = workspaceLayout.collapsed;
     workspaceById("btnWorkspaceDetails").hidden = workspaceLayout.collapsed || bounds.canSplit;
     split.hidden = workspaceLayout.collapsed || !bounds.canSplit;
-    collapse.textContent = workspaceLayout.collapsed ? "Expand Live Control" : "Collapse Live Control";
+    setOperatorControlText(collapse, workspaceLayout.collapsed ? "Expand Live Control" : "Collapse Live Control");
     collapse.setAttribute("aria-expanded", String(!workspaceLayout.collapsed));
     if(bounds.canSplit){
       split.setAttribute("aria-valuemin", String(bounds.low));

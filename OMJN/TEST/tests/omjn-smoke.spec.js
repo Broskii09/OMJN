@@ -1194,8 +1194,14 @@ test.describe("OMJN Phase 3C canonical state synchronization",()=>{
     const oldRaw=await raw(page);
     await startNextPerformer(page);
     await page.locator("#btnPauseResume").click();
+    // A successful native click is not itself proof of a committed Pause.
+    // Establish the intended revision gap before corrupting the fixture;
+    // retain the original strict lower-revision and retired-lineage checks.
+    await expect(page.locator("#statusBanner")).toContainText("Phase: PAUSED");
     const latestRaw=await raw(page);
     const latest=JSON.parse(latestRaw);
+    expect(latest.phase).toBe("PAUSED");
+    expect(latest.stateRevision).toBeGreaterThan(JSON.parse(oldRaw).stateRevision+1);
     const viewer=await openViewerPage(context,[]);
     await current(viewer,latest);
     // Rehearse an older mirror and corrupt primary, then reacquire the owner.

@@ -20,7 +20,7 @@ async function evidence(page,testInfo,name){
   const g=await page.evaluate(ids=>{
     const rect=el=>{const r=el.getBoundingClientRect();return {x:r.x,y:r.y,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
     const strip=document.querySelector("#operatorTransport");
-    return {viewport:{width:innerWidth,height:innerHeight},mode:document.body.dataset.workspaceMode,scroll:document.body.dataset.workspaceScroll,sticky:document.body.dataset.workspaceSticky,theme:document.body.dataset.workspaceTheme,density:document.body.dataset.workspaceDensity,pageWidth:document.documentElement.scrollWidth,transport:rect(strip),queue:rect(document.querySelector("#leftCard")),detail:rect(document.querySelector("#operatorLivePanel")),rows:[...document.querySelectorAll("#queue > .queueItem")].slice(0,3).map(rect),controls:ids.map(id=>({id,count:document.querySelectorAll("#"+id).length,inside:strip.contains(document.getElementById(id)),...rect(document.getElementById(id))}))};
+    return {viewport:{width:innerWidth,height:innerHeight},mode:document.body.dataset.workspaceMode,scroll:document.body.dataset.workspaceScroll,sticky:document.body.dataset.workspaceSticky,theme:document.body.dataset.workspaceTheme,density:document.body.dataset.workspaceDensity,pageWidth:document.documentElement.scrollWidth,header:rect(document.querySelector("#operatorWorkspaceHeader")),transport:rect(strip),queue:rect(document.querySelector("#leftCard")),detail:rect(document.querySelector("#operatorLivePanel")),rows:[...document.querySelectorAll("#queue > .queueItem")].slice(0,3).map(rect),controls:ids.map(id=>({id,count:document.querySelectorAll("#"+id).length,inside:strip.contains(document.getElementById(id)),...rect(document.getElementById(id))}))};
   },transportIds);
   await testInfo.attach(name+"-geometry",{body:JSON.stringify(g,null,2),contentType:"application/json"});
   await testInfo.attach(name+"-viewport",{body:await page.screenshot({animations:"disabled"}),contentType:"image/png"});
@@ -91,8 +91,15 @@ test("A1 workspace splitter, collapse, density and ownership are presentation on
 
 test.describe("A1 E02-04 native emulated touch and Settings",()=>{
   test.use({contextOptions:{hasTouch:true}});
-  test("390x844 selection, inline Cancel and all six tabs",async({page},testInfo)=>{
+  for(const theme of ["dark","light"]){
+  test("390x844 selection, inline Cancel and all six tabs"+(theme==="light"?" (light)":""),async({page},testInfo)=>{
     const errors=await setup(page);const before=await projection(page);
+    if(theme==="light"){
+      await openOperatorAdvancedSettings(page);
+      await page.locator("#workspaceTheme").selectOption("light");
+      await page.locator("#btnCloseSettings").click();
+    }
+    await expect(page.locator("body")).toHaveAttribute("data-workspace-theme",theme);
     await page.setViewportSize({width:390,height:844});
     await expect(page.locator("body")).toHaveAttribute("data-workspace-mode","stack");
     const row=page.locator("#queue > .queueItem").filter({hasText:"A1 workspace performer"});
@@ -102,13 +109,34 @@ test.describe("A1 E02-04 native emulated touch and Settings",()=>{
     await row.locator(".qExpander input[type=text]").first().fill("Discard this draft");
     await row.locator(".qActionCancel").tap();await expect(row.locator(".qExpander")).toHaveCount(0);
     await expect(row).toContainText("A1 workspace performer");expect(await projection(page)).toEqual(before);
-    await evidence(page,testInfo,"touch-queue");
+    await row.locator(".qName").tap();
+    await expect(row).toHaveClass(/isWorkspaceSelected/);
+    const blankTrigger=page.locator("#queue > .paperSlotEmpty").first().getByRole("button",{name:"Insert special after this open slot"});
+    await expect(blankTrigger).toHaveText("Special");
+    await blankTrigger.scrollIntoViewIfNeeded();
+    const triggerBox=await blankTrigger.boundingBox();
+    expect(triggerBox).not.toBeNull();
+    expect(triggerBox.width).toBeGreaterThanOrEqual(44);
+    await row.locator(".qName").tap();
+    await evidence(page,testInfo,theme==="dark"?"touch-queue":"light-touch-queue");
     await page.locator("#btnSettings").tap();await expect(page.locator("#btnCloseSettings")).toBeFocused();
     for(const tab of ["Viewer","Timer","Visualizer","Crowd","Advanced","Workspace"]){
       await page.getByRole("tab",{name:tab,exact:true}).tap();
       await expect(page.getByRole("tab",{name:tab,exact:true})).toHaveAttribute("aria-selected","true");
-      await expect(page.getByRole("tabpanel",{name:tab,exact:true})).toBeVisible();
-      await testInfo.attach("touch-settings-"+tab,{body:await page.screenshot({animations:"disabled"}),contentType:"image/png"});
+      const panel=page.getByRole("tabpanel",{name:tab,exact:true});
+      await expect(panel).toBeVisible();
+      const geometry=await panel.evaluate(el=>{
+        const rect=n=>{const r=n.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,width:r.width,height:r.height};};
+        const modal=document.querySelector("#settingsModal .modalPanel");
+        return {viewport:{width:innerWidth,height:innerHeight},panel:rect(el),modal:rect(modal),scrollWidth:el.scrollWidth,clientWidth:el.clientWidth,close:rect(document.getElementById("btnCloseSettings"))};
+      });
+      expect(geometry.modal.left).toBeGreaterThanOrEqual(-1);
+      expect(geometry.modal.right).toBeLessThanOrEqual(geometry.viewport.width+1);
+      expect(geometry.panel.left).toBeGreaterThanOrEqual(-1);
+      expect(geometry.panel.right).toBeLessThanOrEqual(geometry.viewport.width+1);
+      const name=(theme==="dark"?"touch-settings-":"light-touch-settings-")+tab;
+      await testInfo.attach(name+"-geometry",{body:JSON.stringify(geometry,null,2),contentType:"application/json"});
+      await testInfo.attach(name,{body:await page.screenshot({animations:"disabled"}),contentType:"image/png"});
     }
     await page.getByRole("tab",{name:"Workspace"}).focus();await page.keyboard.press("ArrowLeft");
     await expect(page.getByRole("tab",{name:"Advanced"})).toBeFocused();
@@ -116,6 +144,7 @@ test.describe("A1 E02-04 native emulated touch and Settings",()=>{
     await page.keyboard.press("Escape");await expect(page.locator("#settingsModal")).toBeHidden();await expect(page.locator("#btnSettings")).toBeFocused();
     expect(await projection(page)).toEqual(before);expect(errors).toEqual([]);
   });
+  }
 });
 
 
@@ -209,5 +238,110 @@ test("A1 Last Call and refresh reserve space for native deletion Undo",async({pa
   await expect(lastCall).toBeHidden();
   await refresh.locator('[data-action="dismiss"]').click();
   await expect(refresh).toBeHidden();
+  expect(errors).toEqual([]);
+});
+
+
+// A1-L: prove the native Pause target and both tick-rendered labels
+// survive actual UI updates. No DOM click, fake tick or retry.
+test("A1 transport control nodes survive native pointer hold across real UI ticks",async({page},testInfo)=>{
+  const errors=await setup(page);
+  await page.setViewportSize({width:1280,height:720});
+  page.once("dialog",dialog=>dialog.accept());
+  await page.locator("#btnStart").click();
+  await expect(page.locator("#statusBanner")).toContainText("Phase: LIVE");
+  const before=await page.evaluate(()=>{const s=OMJN.loadState();return {phase:s.phase,revision:s.stateRevision,lineage:s.stateLineage};});
+  expect(before.phase).toBe("LIVE");
+  const label=page.locator("#btnPauseResumeLabel");
+  await label.hover();
+  const box=await label.boundingBox();
+  expect(box).not.toBeNull();
+  const point={x:box.x+box.width/2,y:box.y+box.height/2};
+  await page.mouse.move(point.x,point.y);
+  const initial=await page.evaluate(point=>{
+    const button=document.getElementById("btnPauseResume"),label=document.getElementById("btnPauseResumeLabel"),viewer=document.getElementById("btnViewerTimerToggle");
+    const probe={ticks:0,button,label,viewer,labelNode:label.firstChild,viewerNode:viewer.firstChild,events:[]};
+    probe.listener=event=>probe.events.push(event.type);
+    for(const type of ["pointerdown","pointerup","click"])button.addEventListener(type,probe.listener);
+    probe.observer=new MutationObserver(()=>probe.ticks++);
+    probe.observer.observe(document.getElementById("timerLine"),{childList:true,characterData:true,subtree:true});
+    window.__OMJN_A1_TRANSPORT_PROBE=probe;
+    return {hit:button.contains(document.elementFromPoint(point.x,point.y))};
+  },point);
+  expect(initial.hit).toBe(true);
+  await page.mouse.down();
+  let stable;
+  try{
+    await page.evaluate(()=>{window.__OMJN_A1_TRANSPORT_PROBE.ticks=0;});
+    await expect.poll(()=>page.evaluate(()=>window.__OMJN_A1_TRANSPORT_PROBE.ticks)).toBeGreaterThanOrEqual(2);
+    stable=await page.evaluate(point=>{
+      const p=window.__OMJN_A1_TRANSPORT_PROBE;
+      return {ticks:p.ticks,labelStable:p.labelNode===p.label.firstChild,viewerStable:p.viewerNode===p.viewer.firstChild,hit:p.button.contains(document.elementFromPoint(point.x,point.y)),connected:p.button.isConnected};
+    },point);
+  }finally{await page.mouse.up();}
+  const events=await page.evaluate(()=>{
+    const p=window.__OMJN_A1_TRANSPORT_PROBE;
+    p.observer.disconnect();
+    for(const type of ["pointerdown","pointerup","click"])p.button.removeEventListener(type,p.listener);
+    delete window.__OMJN_A1_TRANSPORT_PROBE;
+    return p.events;
+  });
+  await testInfo.attach("native-transport-tick",{body:JSON.stringify({before,point,stable,events},null,2),contentType:"application/json"});
+  expect(stable).toMatchObject({labelStable:true,viewerStable:true,hit:true,connected:true});
+  expect(events).toEqual(["pointerdown","pointerup","click"]);
+  await expect(page.locator("#statusBanner")).toContainText("Phase: PAUSED");
+  const paused=await page.evaluate(()=>{const s=OMJN.loadState();return {phase:s.phase,revision:s.stateRevision,lineage:s.stateLineage};});
+  expect(paused).toEqual({phase:"PAUSED",revision:before.revision+1,lineage:before.lineage});
+  await page.locator("#btnPauseResume").click();
+  await expect(page.locator("#statusBanner")).toContainText("Phase: LIVE");
+  expect(await page.evaluate(()=>OMJN.loadState().stateRevision)).toBe(before.revision+2);
+  expect(errors).toEqual([]);
+});
+
+// Record actual ordinary and blank row dimensions, not the CSS min-height.
+// The approved final numeric acceptance remains a separate decision.
+test("A1 density controls measure real rows without clipping or hover reflow",async({page},testInfo)=>{
+  const errors=await setup(page);
+  await addPerformerFromFirstOpenSlot(page,"Density second");
+  await addPerformerFromFirstOpenSlot(page,"Density ordinary");
+  await expect(page.locator("#queue .qInlineSavedChip")).toHaveCount(0);
+  const before=await projection(page);
+  const row=page.locator("#queue > .queueItem").filter({hasText:"Density ordinary"});
+  const measurements={};
+  for(const density of ["compact","normal","spacious"]){
+    await page.locator("#btnSettings").click();
+    await page.getByRole("tab",{name:"Workspace",exact:true}).click();
+    await page.locator("#workspaceDensity").selectOption(density);
+    await expect(page.locator("body")).toHaveAttribute("data-workspace-density",density);
+    await page.locator("#btnCloseSettings").click();
+    await row.locator(".qName").scrollIntoViewIfNeeded();
+    const beforeHover=await row.boundingBox();
+    await row.locator(".qName").hover();
+    const data=await row.evaluate(el=>{
+      const rect=n=>{const r=n.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
+      const blank=document.querySelector("#queue > .paperSlotEmpty");
+      return {row:rect(el),blank:rect(blank),neighbor:rect(el.nextElementSibling),controls:[...el.querySelectorAll(".qActions button,.qDeleteColumn button,.qMoveColumn button")].map(b=>({name:b.textContent,disabled:b.disabled,scrollWidth:b.scrollWidth,clientWidth:b.clientWidth,...rect(b)})),blankSpecial:rect(blank.querySelector(".qBlankSpecialTrigger")),header:rect(document.getElementById("operatorWorkspaceHeader")),transport:rect(document.getElementById("operatorTransport"))};
+    });
+    measurements[density]=data;
+    expect(Math.abs(beforeHover.height-data.row.height)).toBeLessThanOrEqual(1);
+    expect(data.row.bottom).toBeLessThanOrEqual(data.neighbor.top+1);
+    expect(data.blankSpecial.width).toBeGreaterThanOrEqual(44);
+    for(const c of data.controls){
+      expect(c.width,c.name).toBeGreaterThan(0);
+      expect(c.height,c.name).toBeGreaterThan(0);
+      expect(c.left,c.name).toBeGreaterThanOrEqual(data.row.left-1);
+      expect(c.right,c.name).toBeLessThanOrEqual(data.row.right+1);
+      expect(c.top,c.name).toBeGreaterThanOrEqual(data.row.top-1);
+      expect(c.bottom,c.name).toBeLessThanOrEqual(data.row.bottom+1);
+      expect(c.scrollWidth,c.name).toBeLessThanOrEqual(c.clientWidth+1);
+    }
+    await testInfo.attach("density-"+density+"-viewport",{body:await page.screenshot({animations:"disabled"}),contentType:"image/png"});
+  }
+  await testInfo.attach("actual-density-geometry",{body:JSON.stringify(measurements,null,2),contentType:"application/json"});
+  for(const kind of ["row","blank"]){
+    expect(measurements.compact[kind].height).toBeLessThanOrEqual(measurements.normal[kind].height+1);
+    expect(measurements.normal[kind].height).toBeLessThanOrEqual(measurements.spacious[kind].height+1);
+  }
+  expect(await projection(page)).toEqual(before);
   expect(errors).toEqual([]);
 });
