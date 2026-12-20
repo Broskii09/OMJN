@@ -1,5 +1,5 @@
 const {test,expect}=require("./omjn-browser-fixtures");
-const {addPerformerFromFirstOpenSlot,startNextPerformer,watchPageErrors}=require("./omjn-test-helpers");
+const {addPerformerFromFirstOpenSlot,startNextPerformer,watchPageErrors,openOperatorAdvancedSettings,addHouseBandMember,addHouseBandSetAfterFirstOpenSlot}=require("./omjn-test-helpers");
 async function setup(page){
   const errors=[];watchPageErrors(page,errors);
   await page.addInitScript(()=>{window.__OMJN_TEST_LAST_CALL_NOW_MS=Date.parse("2026-04-18T18:00:00-05:00");});
@@ -123,7 +123,7 @@ test("A1-S validated JSON import cancellation preserves exact state and history"
 test("A1-S optional Start disabled still enforces mandatory early End and single-use reset",async({page,context})=>{
   const errors=await setup(page);
   // Explicit saved preference through existing UI, not a protocol bypass.
-  await page.locator("#btnSettings").click();
+  await openOperatorAdvancedSettings(page);
   await page.locator("#startGuard").uncheck();
   await page.locator("#endGuard").uncheck();
   await page.locator("#btnCloseSettings").click();
@@ -140,5 +140,31 @@ test("A1-S optional Start disabled still enforces mandatory early End and single
     expect((await send(viewer,"OPERATOR_RESET_TIMER",null,approval(reset))).status).toBe("rejected");
     expect(await raw(page)).toEqual(after);
   }finally{await viewer.close();}
+  expect(errors).toEqual([]);
+});
+
+test("A0-R02 nested House Band Cancel retains the unsaved outer editor draft",async({page})=>{
+  const errors=await setup(page);
+  await addHouseBandMember(page,"Nested guitar fixture","guitar");
+  const row=await addHouseBandSetAfterFirstOpenSlot(page,"Nested guitar fixture");
+  await row.locator(".qActionEdit").click();
+  const editor=row.locator("[data-inline-edit-root]");
+  await expect(editor).toBeVisible();
+  const notes=editor.locator("textarea:visible").first();
+  await notes.fill("Outer draft stays private until its own save");
+  const before=await raw(page);
+  const trigger=editor.locator("[data-hb-set-edit]");
+  await trigger.click();
+  await expect(page.locator("#hbBuildModal")).toBeVisible();
+  await page.locator("#btnHbBuildClearAll").click();
+  await expect(editor).toBeVisible();
+  await page.locator("#btnHbBuildCancel").click();
+  await expect(page.locator("#hbBuildModal")).toBeHidden();
+  await expect(editor).toBeVisible();
+  await expect(notes).toHaveValue("Outer draft stays private until its own save");
+  await expect(trigger).toBeFocused();
+  expect(await raw(page)).toEqual(before);
+  await row.locator(".qActionCancel").click();
+  expect(await raw(page)).toEqual(before);
   expect(errors).toEqual([]);
 });

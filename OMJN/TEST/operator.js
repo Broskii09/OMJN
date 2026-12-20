@@ -2095,6 +2095,7 @@ setBgColor: document.getElementById("setBgColor"),
     btnHbEdit.type = "button";
     btnHbEdit.className = "btn small";
     btnHbEdit.textContent = "Edit set…";
+    btnHbEdit.dataset.hbSetEdit="true";
     btnHbEdit.style.marginTop = "8px";
     btnHbEdit.addEventListener("click", (e) => {
       e.preventDefault();
@@ -6982,6 +6983,9 @@ function render(options = {}){
   // ---- House Band Set Builder Modal ----
 
   function openHbBuildModal(ctx){
+    // A nested builder is not an outside edit. Keep the outer draft until
+    // its own explicit or legacy outside-save action, including after Cancel.
+    cancelPendingOutsideEditSave();
     hbBuildCtx = ctx || { mode: "add" };
     hbBuildDraft = buildHbBuildDraftFromState(hbBuildCtx.slotId || null);
     if(!els.hbBuildModal) return;
@@ -6992,11 +6996,13 @@ function render(options = {}){
   }
 
   function closeHbBuildModal(){
+    const returnToEditor=hbBuildCtx?.mode==="edit"&&editingId===hbBuildCtx.slotId&&!els.hbBuildModal?.hidden&&OMJN.hasOperatorOwnership();
     hbBuildCtx = null;
     hbBuildDraft = null;
     if(!els.hbBuildModal) return;
     els.hbBuildModal.hidden = true;
     document.body.classList.remove("modalOpen");
+    if(returnToEditor)document.querySelector(".queueItem.isEditing [data-hb-set-edit]")?.focus();
   }
 
   function buildHbBuildDraftFromState(slotId){
@@ -8229,9 +8235,16 @@ function updateAdPreview(){
     if(intent.required&&!confirmOwnerIntent(intent.summary))return false;
     return executeManualTransport(intent);
   }
-  function guardedStart(){return guardedTransport("OPERATOR_START");}
-  function guardedEnd(){return guardedTransport("OPERATOR_END_TO_SPLASH");}
-  function guardedResetTimer(){return guardedTransport("OPERATOR_RESET_TIMER");}
+  function guardedClick(cmd,event){
+    const applied=guardedTransport(cmd);
+    // A canceled or inapplicable command must not implicitly save a draft
+    // via the document's legacy outside-click handler.
+    if(!applied)event?.stopPropagation?.();
+    return applied;
+  }
+  function guardedStart(event){return guardedClick("OPERATOR_START",event);}
+  function guardedEnd(event){return guardedClick("OPERATOR_END_TO_SPLASH",event);}
+  function guardedResetTimer(event){return guardedClick("OPERATOR_RESET_TIMER",event);}
   const remoteConfirmations=new Map();
   const REMOTE_CONFIRM_TTL=15000; // existing command TTL; never auto-retry
   const REMOTE_CONFIRM_LIMIT=32;
@@ -9256,7 +9269,7 @@ els.showTitle.addEventListener("input", () => {
 
 
     // Timer-up modal bindings (operator reminder when time hits 0:00)
-    if(els.btnTimerUpEnd) els.btnTimerUpEnd.addEventListener("click", () => { if(guardedEnd())closeTimerUpModal(); });
+    if(els.btnTimerUpEnd) els.btnTimerUpEnd.addEventListener("click", (e) => { if(guardedEnd(e))closeTimerUpModal(); });
     if(els.btnTimerUpPause) els.btnTimerUpPause.addEventListener("click", () => pause());
     if(els.btnTimerUpResume) els.btnTimerUpResume.addEventListener("click", () => resume());
     if(els.btnTimerUpSnooze) els.btnTimerUpSnooze.addEventListener("click", () => {
@@ -9309,6 +9322,9 @@ els.showTitle.addEventListener("input", () => {
         closeSpecialInsertMenu();
       }
       if(!editingId || !editDraft) return;
+      // The nested House Band modal can already be hidden by its button's
+      // handler when this click bubbles. Test ancestry, not visibility.
+      if(target?.closest?.('#hbBuildModal,#operatorRoutineNotices,#workspaceSplitter,#btnWorkspaceCollapse,#btnWorkspaceDetails,.settingsPanel[data-panel="workspace"]'))return;
       const currentEditId = editingId;
       const editingRow = document.querySelector(`.queueItem.isEditing[data-id="${currentEditId}"]`);
       if(editingRow && target && editingRow.contains(target)) return;
