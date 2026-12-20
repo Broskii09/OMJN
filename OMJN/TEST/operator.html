@@ -34,11 +34,12 @@
                     </div>
                 </div>
         </header>
+        <!-- Actionable feedback stays inside the ownership root, independent of transport height. -->
+        <div class="queueUndoNotice" id="queueUndoNotice" hidden aria-live="polite">
+            <div class="queueUndoNoticeText" id="queueUndoNoticeText">Deleted. Undo last action?</div>
+            <button class="btn tiny" id="btnQueueUndoNotice" type="button">Undo</button>
+        </div>
         <section class="card operatorTransport" id="operatorTransport" aria-label="Persistent show transport">
-            <div class="queueUndoNotice" id="queueUndoNotice" hidden aria-live="polite">
-                    <div class="queueUndoNoticeText" id="queueUndoNoticeText">Deleted. Undo last action?</div>
-                    <button class="btn tiny" id="btnQueueUndoNotice" type="button">Undo</button>
-                </div>
             <div class="statusBanner statusBannerInline" id="statusBanner"></div>
             <div class="liveControlPanel">
                 <div class="operatorTransportMain">

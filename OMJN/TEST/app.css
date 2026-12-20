@@ -6124,10 +6124,17 @@ html:has(> body.operatorPage[data-workspace-scroll="document"]){scroll-padding-t
 .operatorPage .operatorWorkspaceHeader .operatorUtilityToolbar{flex:1 1 auto;display:flex;gap:5px;justify-content:flex-end;flex-wrap:wrap;}
 .operatorPage .operatorWorkspaceHeader .operatorUtilityToolbar .btn{width:auto;min-height:32px;padding:5px 9px;white-space:normal;}
 .operatorPage .operatorTransport{display:grid;gap:6px;position:relative;z-index:65;}
-body.operatorPage[data-workspace-sticky="true"] .operatorTransport{position:sticky;top:0;}
+body.operatorPage[data-workspace-sticky="true"] .operatorTransport{position:sticky;top:var(--operator-undo-offset,0px);}
 .operatorPage .operatorTransport .statusBannerInline{min-width:0;width:100%;min-height:0;justify-content:flex-start;padding:3px 5px;gap:4px;margin:0;border-radius:7px;}
 .operatorPage .operatorTransport .statusBanner .sbItem{flex:0 1 auto;min-width:0;max-width:100%;padding:3px 6px;justify-content:flex-start;overflow-wrap:anywhere;font-size:11px;}
-.operatorPage .operatorTransport .queueUndoNotice{position:static;margin:0;padding:4px 8px;}
+/* A1-L / DYN-23: keep the single actionable notice reachable even when a
+   shallow viewport cannot accommodate the full sticky transport. */
+.operatorPage .container.operatorWorkspace > #queueUndoNotice{
+  position:relative;top:auto;z-index:66;flex:0 0 auto;min-width:0;margin:0;padding:4px 8px;
+}
+body.operatorPage[data-workspace-scroll="document"] .container.operatorWorkspace > #queueUndoNotice{position:sticky;top:0;}
+.operatorPage #queueUndoNoticeText{min-width:0;overflow-wrap:anywhere;color:var(--text);}
+.operatorPage #btnQueueUndoNotice{flex:0 0 auto;}
 .operatorPage .operatorTransport .liveControlPanel{display:grid;gap:6px;margin:0;padding:0;background:none;border:0;box-shadow:none;}
 .operatorPage .operatorTransportMain{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0;}
 .operatorPage .operatorTransportIdentity{flex:1 1 130px;min-width:0;overflow-wrap:anywhere;}

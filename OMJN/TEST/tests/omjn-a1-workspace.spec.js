@@ -117,3 +117,50 @@ test.describe("A1 E02-04 native emulated touch and Settings",()=>{
     expect(await projection(page)).toEqual(before);expect(errors).toEqual([]);
   });
 });
+
+
+// DYN-23 / E03: a deletion notice must remain in the viewport, including
+// document-scroll fallback when the complete transport cannot stay sticky.
+test("A1 actionable Undo remains reachable in both themes across scroll modes",async({page},testInfo)=>{
+  const errors=await setup(page);
+  for(const theme of ["dark","light"]){
+    if(theme==="light"){
+      await page.setViewportSize({width:1440,height:900});
+      await openOperatorAdvancedSettings(page);
+      await page.locator("#workspaceTheme").selectOption("light");
+      await page.locator("#btnCloseSettings").click();
+    }
+    for(const viewport of [{width:1440,height:900},{width:1536,height:322},{width:390,height:844}]){
+      await page.setViewportSize(viewport);
+      const blanks=page.locator("#queue > .paperSlotEmpty");
+      const count=await blanks.count();
+      const target=page.locator('#queue > .paperSlotEmpty[data-paper-slot="10"]');
+      await expect(target).toHaveCount(1);
+      const before=await page.evaluate(()=>OMJN.loadState().queue.map(x=>x.id));
+      page.once("dialog",dialog=>dialog.accept());
+      await target.locator(".qActionDeleteBlank").click();
+      const notice=page.locator("#queueUndoNotice");
+      await expect(notice).toBeInViewport({ratio:0.99});
+      await expect(blanks).toHaveCount(count-1);
+      const geometry=await notice.evaluate(el=>{
+        const rect=n=>{const r=n.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,width:r.width,height:r.height};};
+        const button=document.getElementById("btnQueueUndoNotice");
+        const r=button.getBoundingClientRect();
+        return {notice:rect(el),undo:rect(button),strip:rect(document.getElementById("operatorTransport")),sticky:document.body.dataset.workspaceSticky,mode:document.body.dataset.workspaceScroll,viewport:{width:innerWidth,height:innerHeight},ownedRoot:!!el.closest("body > .operatorWorkspace"),hit:button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))};
+      });
+      const name=theme+"-undo-"+viewport.width+"x"+viewport.height;
+      await testInfo.attach(name+"-geometry",{body:JSON.stringify(geometry,null,2),contentType:"application/json"});
+      await testInfo.attach(name+"-viewport",{body:await page.screenshot({animations:"disabled"}),contentType:"image/png"});
+      expect(geometry.ownedRoot).toBe(true);
+      expect(geometry.hit).toBe(true);
+      expect(geometry.notice.top).toBeGreaterThanOrEqual(-1);
+      expect(geometry.notice.bottom).toBeLessThanOrEqual(viewport.height+1);
+      if(geometry.sticky==="true") expect(geometry.strip.top).toBeGreaterThanOrEqual(geometry.notice.bottom-1);
+      await page.locator("#btnQueueUndoNotice").click();
+      await expect(notice).toBeHidden();
+      await expect(blanks).toHaveCount(count);
+      expect(await page.evaluate(()=>OMJN.loadState().queue.map(x=>x.id))).toEqual(before);
+    }
+  }
+  expect(errors).toEqual([]);
+});

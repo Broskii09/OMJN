@@ -756,7 +756,10 @@ setBgColor: document.getElementById("setBgColor"),
       clearTimeout(queueUndoNoticeTimer);
       queueUndoNoticeTimer = null;
     }
-    if(els.queueUndoNotice) els.queueUndoNotice.hidden = true;
+    if(els.queueUndoNotice && !els.queueUndoNotice.hidden){
+      els.queueUndoNotice.hidden = true;
+      renderWorkspaceLayout();
+    }
   }
 
   function showQueueUndoNotice(message = "Deleted. Undo last action?"){
@@ -767,16 +770,13 @@ setBgColor: document.getElementById("setBgColor"),
     }
     els.queueUndoNoticeText.textContent = message;
     els.queueUndoNotice.hidden = false;
-    if(typeof els.queueUndoNotice.scrollIntoView === "function"){
-      requestAnimationFrame(() => {
-        try{
-          els.queueUndoNotice.scrollIntoView({ block:"nearest", inline:"nearest" });
-        }catch(_){}
-      });
-    }
+    // The independent sticky notice is available immediately after commit.
+    // Reconcile its measured space before the next paint; do not scroll away
+    // from the queue action or steal keyboard focus.
+    renderWorkspaceLayout();
     queueUndoNoticeTimer = setTimeout(() => {
       queueUndoNoticeTimer = null;
-      if(els.queueUndoNotice) els.queueUndoNotice.hidden = true;
+      hideQueueUndoNotice();
     }, 10000);
   }
 
@@ -8566,13 +8566,18 @@ function start(){
     workspaceById("workspaceSplitValue").textContent = workspaceLayout.split + "% preferred; " + (workspaceLayout.collapsed ? "Live Control collapsed" : bounds.canSplit ? effective + "% effective" : "stacked for available width");
     const strip = workspaceById("operatorTransport");
     const header = workspaceById("operatorWorkspaceHeader");
-    const panelMode = (bounds.canSplit || workspaceLayout.collapsed) && innerWidth >= 900 && innerHeight - header.offsetHeight - strip.offsetHeight >= 270;
+    const gap = parseFloat(getComputedStyle(header.parentElement).rowGap) || 0;
+    const noticeHeight = els.queueUndoNotice.hidden ? 0 : els.queueUndoNotice.offsetHeight;
+    const noticeSpace = noticeHeight ? noticeHeight + gap : 0;
+    const panelMode = (bounds.canSplit || workspaceLayout.collapsed) && innerWidth >= 900 && innerHeight - header.offsetHeight - strip.offsetHeight - noticeSpace >= 270;
     body.dataset.workspaceScroll = panelMode ? "panels" : "document";
-    // Keep the transport sticky where there is usable room below it. At extreme
-    // zoom/shallow sizes allow document scrolling rather than trap the queue.
-    const sticky = !panelMode && innerHeight - strip.offsetHeight >= 120;
+    // Account for actionable feedback separately. When the transport cannot
+    // remain sticky without trapping the queue, the notice still can.
+    const sticky = !panelMode && innerHeight - strip.offsetHeight - noticeSpace >= 120;
     body.dataset.workspaceSticky = String(sticky);
-    document.documentElement.style.setProperty("--operator-scroll-padding", sticky ? strip.offsetHeight + 8 + "px" : "0px");
+    body.style.setProperty("--operator-undo-offset", noticeSpace + "px");
+    const scrollPadding = panelMode ? 0 : noticeSpace + (sticky ? strip.offsetHeight + gap : 0);
+    document.documentElement.style.setProperty("--operator-scroll-padding", scrollPadding + "px");
   }
 
   function scheduleWorkspaceLayout(){
@@ -8646,7 +8651,7 @@ function start(){
     });
     window.addEventListener("resize",scheduleWorkspaceLayout);
     const observer = new ResizeObserver(scheduleWorkspaceLayout);
-    for(const id of ["operatorWorkspaceBody","operatorWorkspaceHeader","operatorTransport"]) observer.observe(workspaceById(id));
+    for(const id of ["operatorWorkspaceBody","operatorWorkspaceHeader","operatorTransport","queueUndoNotice"]) observer.observe(workspaceById(id));
     renderWorkspaceLayout();
   }
 
