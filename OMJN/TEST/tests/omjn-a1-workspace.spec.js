@@ -86,7 +86,10 @@ test("A1 workspace splitter, collapse, density and ownership are presentation on
   await page.locator("#btnCloseSettings").click();await evidence(page,testInfo,"spacious");
   const standby=await context.newPage();
   try{await standby.goto("operator.html");await expect(standby.locator("body")).toHaveAttribute("data-operator-ownership","standby");expect(await standby.locator("body > .container").evaluate(el=>el.inert)).toBe(true);await expect(standby.locator("#btnAcquireOperator")).toBeVisible();}finally{await standby.close();}
-  expect(await projection(page)).toEqual(before);expect(errors).toEqual([]);
+  const after=await projection(page);
+  expect(after.slice(0,4)).toEqual(before.slice(0,4));
+  expect(JSON.parse(after[4]).lastUsed.operator).toMatchObject({density:"spacious",liveControlVisible:true});
+  expect(errors).toEqual([]);
 });
 
 test.describe("A1 E02-04 native emulated touch and Settings",()=>{
@@ -342,6 +345,110 @@ test("A1 density controls measure real rows without clipping or hover reflow",as
     expect(measurements.compact[kind].height).toBeLessThanOrEqual(measurements.normal[kind].height+1);
     expect(measurements.normal[kind].height).toBeLessThanOrEqual(measurements.spacious[kind].height+1);
   }
-  expect(await projection(page)).toEqual(before);
+  const after=await projection(page);
+  expect(after.slice(0,4)).toEqual(before.slice(0,4));
+  expect(JSON.parse(after[4]).lastUsed.operator.density).toBe("spacious");
+  expect(errors).toEqual([]);
+});
+
+
+async function openWorkspace(page){
+  await page.locator("#btnSettings").click();
+  await page.getByRole("tab",{name:"Workspace",exact:true}).click();
+}
+async function savedWorkspace(page){
+  return page.evaluate(()=>JSON.parse(localStorage.getItem(OMJN.scopedKey("workspace.layout.v1"))||"null"));
+}
+test("A1-M saves intended layout and named workspaces without operational writes",async({page,context})=>{
+  const errors=await setup(page),before=await projection(page);
+  expect(before[4]).toBeNull();
+  await page.evaluate(()=>localStorage.setItem("omjn.prod.workspace.layout.v1","production sentinel"));
+  await openWorkspace(page);
+  await page.locator("#workspaceDensity").selectOption("compact");
+  await expect(page.locator("#workspaceLayoutStatus")).toContainText("Workspace saved");
+  await page.locator("#workspaceSplit").focus();
+  await page.keyboard.press("End");
+  await expect.poll(async()=> (await savedWorkspace(page)).lastUsed.operator.queueRatio).toBe(.75);
+  await page.locator("#workspacePresetName").fill("Stage layout");
+  await page.locator("#btnWorkspaceSavePreset").click();
+  await expect.poll(async()=> (await savedWorkspace(page)).named.length).toBe(1);
+  const preset=(await savedWorkspace(page)).named[0];
+  await page.locator("#workspacePresetName").fill("Stage renamed");
+  await page.locator("#btnWorkspaceRenamePreset").click();
+  await expect.poll(async()=> (await savedWorkspace(page)).named[0].name).toBe("Stage renamed");
+  expect((await savedWorkspace(page)).named[0].id).toBe(preset.id);
+  await page.locator("#workspaceDensity").selectOption("spacious");
+  await expect.poll(async()=> (await savedWorkspace(page)).lastUsed.operator.density).toBe("spacious");
+  await page.locator("#workspaceApplyTheme").uncheck();
+  await page.locator("#btnWorkspaceLoadPreset").click();
+  await expect.poll(async()=> (await savedWorkspace(page)).lastUsed.operator.density).toBe("compact");
+  await expect(page.locator("#workspacePresetThemeStatus")).toContainText("theme unchanged");
+  await page.locator("#btnCloseSettings").click();
+  const persisted=await savedWorkspace(page);
+  await page.setViewportSize({width:390,height:844});
+  await expect(page.locator("body")).toHaveAttribute("data-workspace-mode","stack");
+  expect(await savedWorkspace(page)).toEqual(persisted);
+  await page.reload();
+  await expect(page.locator("body")).toHaveAttribute("data-workspace-density","compact");
+  await page.setViewportSize({width:1536,height:900});
+  await expect(page.locator("body")).toHaveAttribute("data-workspace-mode","split");
+  await openWorkspace(page);
+  await expect(page.locator("#workspaceSplit")).toHaveValue("75");
+  await page.locator("#workspacePreset").selectOption(preset.id);
+  page.once("dialog",d=>d.dismiss());
+  await page.locator("#btnWorkspaceDeletePreset").click();
+  expect((await savedWorkspace(page)).named.length).toBe(1);
+  page.once("dialog",d=>d.accept());
+  await page.locator("#btnWorkspaceDeletePreset").click();
+  await expect.poll(async()=> (await savedWorkspace(page)).named.length).toBe(0);
+  await page.locator("#btnCloseSettings").click();
+  expect((await projection(page)).slice(0,4)).toEqual(before.slice(0,4));
+  expect(await page.evaluate(()=>localStorage.getItem("omjn.prod.workspace.layout.v1"))).toBe("production sentinel");
+  expect(errors).toEqual([]);
+});
+test("A1-M invalid records stay byte-exact until explicit recovery; failed writes retain layout",async({page})=>{
+  const errors=await setup(page),before=await projection(page);
+  const future='{"version":99,"unknown":"preserve"}';
+  await page.evaluate(raw=>localStorage.setItem(OMJN.scopedKey("workspace.layout.v1"),raw),future);
+  await page.reload();
+  await expect(page.locator("#workspaceLayoutNotice")).toContainText("unsupported");
+  expect((await projection(page))[4]).toBe(future);
+  await openWorkspace(page);
+  await page.locator("#workspaceDensity").selectOption("spacious");
+  await expect(page.locator("#workspaceLayoutStatus")).toContainText("not saved");
+  expect((await projection(page))[4]).toBe(future);
+  page.once("dialog",d=>d.dismiss());await page.locator("#btnWorkspaceLayoutReset").click();
+  expect((await projection(page))[4]).toBe(future);
+  page.once("dialog",d=>d.accept());await page.locator("#btnWorkspaceLayoutReset").click();
+  await expect(page.locator("#workspaceLayoutStatus")).toContainText("layout reset");
+  const prior=await savedWorkspace(page);
+  await page.evaluate(()=>{
+    const set=Storage.prototype.setItem;
+    Storage.prototype.setItem=function(k,v){if(k===OMJN.scopedKey("workspace.layout.v1"))throw new DOMException("QA","QuotaExceededError");return set.call(this,k,v);};
+  });
+  await page.locator("#workspaceDensity").selectOption("compact");
+  await expect(page.locator("#workspaceLayoutStatus")).toContainText("not saved");
+  await expect(page.locator("#workspaceDensity")).toHaveValue("normal");
+  expect(await savedWorkspace(page)).toEqual(prior);
+  expect((await projection(page)).slice(0,4)).toEqual(before.slice(0,4));
+  expect(errors).toEqual([]);
+});
+test("A1-M external layout change waits for an open inline draft and never discards it",async({page,context})=>{
+  const errors=await setup(page),before=await projection(page);
+  const other=await context.newPage();
+  try{
+    await other.goto("viewer.html");
+    const row=page.locator("#queue > .queueItem").filter({hasText:"A1 workspace performer"});
+    await row.getByRole("button",{name:"Edit",exact:true}).click();
+    await row.locator(".qExpander input[type=text]").first().fill("Keep draft");
+    await other.evaluate(()=>localStorage.setItem(OMJN.scopedKey("workspace.layout.v1"),JSON.stringify({version:1,revision:1,lastUsed:{operator:{density:"spacious",queueRatio:.6,liveControlVisible:false}},named:[]})));
+    await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+    await expect(page.locator("body")).toHaveAttribute("data-workspace-density","normal");
+    await expect(row.locator(".qExpander input[type=text]").first()).toHaveValue("Keep draft");
+    await row.locator(".qActionCancel").click();
+    await expect(page.locator("body")).toHaveAttribute("data-workspace-density","spacious");
+    await expect(page.locator("#operatorLivePanel")).toBeHidden();
+    expect((await projection(page)).slice(0,4)).toEqual(before.slice(0,4));
+  }finally{await other.close();}
   expect(errors).toEqual([]);
 });

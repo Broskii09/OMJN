@@ -6807,6 +6807,7 @@ function renderKPIs(nowMs = Date.now()){
     if(uiTickHandle) return;
     uiTickHandle = setInterval(() => {
       try{
+        if(workspacePending && !workspaceDraftOpen() && !workspacePreview && !workspaceMutations)syncWorkspacePreferences();
         recordClockTimerSample();
         const tickNow = Date.now();
         const lastCallNow = getLastCallNowMs();
@@ -8516,12 +8517,179 @@ function start(){
     els.btnSettings?.focus?.();
   }
 
-  // A1-L: presentation-only workspace. No storage schema, show mutation,
-  // command routing or ownership acquisition is added here (A1-M/S follow).
-  let workspaceLayout = {split:65, collapsed:false, density:"normal"};
+  // A1-M: only the additive, scoped layout record. Appearance retains its
+  // existing separate authority; never store operational or audio settings.
+  const WORKSPACE_LAYOUT_KEY = OMJN.scopedKey("workspace.layout.v1");
+  const WORKSPACE_LAYOUT_LOCK = OMJN.scopedKey("workspace.layout.lock.v1");
+  const WORKSPACE_PRESET_LIMIT = 20;
+  const WORKSPACE_NAME_LIMIT = 64;
+  const WORKSPACE_RAW_LIMIT = 32768;
+  const workspaceDefaults = () => ({split:65, collapsed:false, density:"normal"});
+  const encodeWorkspace = layout => ({density:layout.density,queueRatio:layout.split/100,liveControlVisible:!layout.collapsed});
+  const decodeWorkspace = value => ({density:value.density,split:Math.round(value.queueRatio*100),collapsed:!value.liveControlVisible});
+  const emptyWorkspace = () => ({version:1,revision:0,lastUsed:{operator:encodeWorkspace(workspaceDefaults())},named:[]});
+  function workspaceShape(value,keys){
+    return !!value && typeof value==="object" && !Array.isArray(value) &&
+      Object.keys(value).length===keys.length && keys.every(key=>Object.hasOwn(value,key));
+  }
+  function validWorkspaceOperator(value){
+    return workspaceShape(value,["density","queueRatio","liveControlVisible"]) &&
+      ["compact","normal","spacious"].includes(value.density) &&
+      Number.isFinite(value.queueRatio) && value.queueRatio>=.45 && value.queueRatio<=.75 &&
+      Math.abs(value.queueRatio*100-Math.round(value.queueRatio*100))<1e-7 &&
+      typeof value.liveControlVisible==="boolean";
+  }
+  function workspaceName(value){
+    return typeof value==="string" ? value.trim().replace(/\s+/g," ") : "";
+  }
+  function parseWorkspaceRecord(raw){
+    if(raw===null)return emptyWorkspace();
+    if(typeof raw!=="string" || raw.length>WORKSPACE_RAW_LIMIT)throw Error("Layout record is too large or unavailable.");
+    let record;
+    try{record=JSON.parse(raw);}catch(_){throw Error("Layout record is malformed.");}
+    if(record?.version!==1)throw Error("Layout version is unsupported.");
+    if(!workspaceShape(record,["version","revision","lastUsed","named"]) ||
+       !Number.isSafeInteger(record.revision)||record.revision<0 ||
+       !workspaceShape(record.lastUsed,["operator"]) || !validWorkspaceOperator(record.lastUsed.operator) ||
+       !Array.isArray(record.named)||record.named.length>WORKSPACE_PRESET_LIMIT)throw Error("Layout record is invalid.");
+    const ids=new Set(),names=new Set();
+    for(const preset of record.named){
+      if(!workspaceShape(preset,["id","name","operator","theme"]) ||
+         typeof preset.id!=="string" || !/^[A-Za-z0-9_-]{1,100}$/.test(preset.id) ||
+         !preset.name || preset.name!==workspaceName(preset.name) || preset.name.length>WORKSPACE_NAME_LIMIT ||
+         /[\x00-\x1f\x7f]/.test(preset.name) || !validWorkspaceOperator(preset.operator) ||
+         !["dark","light"].includes(preset.theme) || ids.has(preset.id) ||
+         names.has(preset.name.toLowerCase()))throw Error("Saved workspace is invalid or duplicated.");
+      ids.add(preset.id);names.add(preset.name.toLowerCase());
+    }
+    return record;
+  }
+  // End pure layout model.
+  let workspaceLayout = workspaceDefaults();
+  let workspaceRecord = emptyWorkspace();
+  let workspaceRaw = undefined;
+  let workspaceInvalid = false;
+  let workspacePending = false;
+  let workspacePreview = false;
+  let workspaceMutations = 0;
   let workspaceSelectedId = null;
   let workspaceFrame = 0;
   const workspaceById = id => document.getElementById(id);
+  function workspaceStatus(message,warning=false){
+    setOperatorControlText(workspaceById("workspaceLayoutStatus"),message);
+    const notice=workspaceById("workspaceLayoutNotice");
+    notice.hidden=!warning;
+    setOperatorControlText(notice,warning?message:"");
+  }
+  function renderWorkspacePresets(preferred){
+    const select=workspaceById("workspacePreset");
+    const selected=preferred??select.value;
+    select.replaceChildren(new Option("Choose a workspace",""));
+    for(const preset of workspaceRecord.named)select.append(new Option(preset.name,preset.id));
+    select.value=workspaceRecord.named.some(p=>p.id===selected)?selected:"";
+    for(const id of ["btnWorkspaceLoadPreset","btnWorkspaceRenamePreset","btnWorkspaceUpdatePreset","btnWorkspaceDeletePreset"]){
+      workspaceById(id).disabled=!select.value;
+    }
+  }
+  function adoptWorkspace(record,raw,selected){
+    workspaceRecord=record;workspaceRaw=raw;workspaceInvalid=false;
+    workspaceLayout=decodeWorkspace(record.lastUsed.operator);
+    renderWorkspacePresets(selected);renderWorkspaceLayout();
+  }
+  function workspaceDraftOpen(){
+    return !!editingId || document.body.classList.contains("modalOpen") || archiveBusy || !!historyRestorePending;
+  }
+  function syncWorkspacePreferences(initial=false){
+    if(!initial && (workspaceDraftOpen() || workspacePreview || workspaceMutations)){
+      workspacePending=true;return;
+    }
+    workspacePending=false;
+    try{
+      const raw=localStorage.getItem(WORKSPACE_LAYOUT_KEY);
+      if(!initial && raw===workspaceRaw && !workspaceInvalid)return;
+      try{
+        adoptWorkspace(parseWorkspaceRecord(raw),raw);
+        workspaceStatus(raw===null?"Using default workspace.":"Workspace restored.");
+      }catch(error){
+        // Preserve the exact unsupported or malformed bytes until explicit
+        // scoped reset. Do not silently replace them with the defaults.
+        workspaceRaw=raw;workspaceInvalid=true;workspaceRecord=emptyWorkspace();
+        workspaceLayout=workspaceDefaults();renderWorkspacePresets();renderWorkspaceLayout();
+        workspaceStatus(error.message+" Existing bytes preserved; use Reset layout to recover.",true);
+      }
+    }catch(_){
+      workspaceInvalid=true;
+      workspaceStatus("Workspace storage unavailable; current layout retained.",true);
+    }
+  }
+  function workspaceNamed(record,id){
+    const preset=record.named.find(p=>p.id===id);
+    if(!preset)throw Error("Saved workspace changed or was removed. Select it again.");
+    return preset;
+  }
+  function checkedWorkspaceName(value,record,except){
+    const name=workspaceName(value);
+    if(!name||name.length>WORKSPACE_NAME_LIMIT||/[\x00-\x1f\x7f]/.test(name))throw Error("Enter a workspace name of 1–64 characters.");
+    if(record.named.some(p=>p.id!==except&&p.name.toLowerCase()===name.toLowerCase()))throw Error("That workspace name already exists. Select it to update explicitly.");
+    return name;
+  }
+  async function mutateWorkspace(change,{resetRaw,selected,message="Workspace saved.",theme=null}={}){
+    if(!OMJN.hasOperatorOwnership())return false;
+    const session=OMJN.getOperatorSession();
+    workspaceMutations++;
+    try{
+      if(!navigator.locks?.request)throw Error("Workspace preference coordination unavailable.");
+      return await navigator.locks.request(WORKSPACE_LAYOUT_LOCK,{mode:"exclusive"},()=>{
+        if(!OMJN.isOperatorSession(session))throw Error("Operator control changed; retry the workspace action.");
+        const prior=localStorage.getItem(WORKSPACE_LAYOUT_KEY);
+        let record;
+        if(resetRaw!==undefined){
+          if(prior!==resetRaw)throw Error("Layout changed while reset was pending. Review it again.");
+          try{record=parseWorkspaceRecord(prior);}catch(_){record=emptyWorkspace();}
+        }else record=parseWorkspaceRecord(prior);
+        const outcome=change(record)||{};
+        if(record.revision>=Number.MAX_SAFE_INTEGER)throw Error("Layout revision limit reached.");
+        record.revision++;
+        const next=JSON.stringify(record);
+        parseWorkspaceRecord(next);
+        if(localStorage.getItem(WORKSPACE_LAYOUT_KEY)!==prior)throw Error("Layout changed in another window; retry.");
+        localStorage.setItem(WORKSPACE_LAYOUT_KEY,next);
+        if(localStorage.getItem(WORKSPACE_LAYOUT_KEY)!==next)throw Error("Layout write could not be verified.");
+        adoptWorkspace(record,next,outcome.selected??selected);
+        workspaceStatus(message);
+        if(typeof theme==="function"){
+          const choice=theme(outcome);
+          if(choice){
+            // Deliberately separate saves: a failed theme never reports an
+            // atomic preset load or rolls back another writer's appearance.
+            const themeControl=workspaceById("workspaceTheme"),status=workspaceById("workspacePresetThemeStatus");
+            try{
+              themeControl.value=choice;
+              themeControl.dispatchEvent(new Event("change",{bubbles:true}));
+              const saved=JSON.parse(localStorage.getItem(OMJN.scopedKey("workspace.appearance.v1"))||"null");
+              const ok=saved?.version===1&&saved.theme===choice&&document.body.dataset.workspaceTheme===choice;
+              setOperatorControlText(status,ok?"Layout saved; shared theme saved separately.":"Layout saved; shared theme not saved. Review appearance settings.");
+            }catch(_){setOperatorControlText(status,"Layout saved; shared theme could not be verified.");}
+          }else setOperatorControlText(workspaceById("workspacePresetThemeStatus"),"Layout saved; shared theme unchanged.");
+        }
+        return true;
+      });
+    }catch(error){
+      // Do not pretend a preview or an unverified write was persisted.
+      try{
+        const actual=localStorage.getItem(WORKSPACE_LAYOUT_KEY);
+        try{adoptWorkspace(parseWorkspaceRecord(actual),actual);}
+        catch(_){workspaceRaw=actual;workspaceInvalid=true;workspaceRecord=emptyWorkspace();workspaceLayout=workspaceDefaults();renderWorkspacePresets();renderWorkspaceLayout();}
+      }catch(_){workspaceLayout=decodeWorkspace(workspaceRecord.lastUsed.operator);renderWorkspaceLayout();}
+      workspaceStatus("Workspace not saved: "+(error?.message||String(error)),true);
+      return false;
+    }finally{workspaceMutations--;}
+  }
+  function persistWorkspaceLayout(change){
+    return mutateWorkspace(record=>{
+      record.lastUsed.operator=encodeWorkspace({...decodeWorkspace(record.lastUsed.operator),...change});
+    });
+  }
 
   function workspaceBounds(){
     const width = workspaceById("operatorWorkspaceBody").clientWidth - 24;
@@ -8598,47 +8766,103 @@ function start(){
 
   function bindWorkspaceLayout(){
     const split = workspaceById("workspaceSplitter");
-    const update = change => {
-      if(!OMJN.hasOperatorOwnership()) return;
-      workspaceLayout = {...workspaceLayout,...change};
-      renderWorkspaceLayout();
+    const resizeValue = value => {
+      const b=workspaceBounds();
+      return b.canSplit&&!workspaceLayout.collapsed ? Math.max(b.low,Math.min(b.high,Math.round(value))) : null;
     };
-    const resizeTo = value => {
-      const b = workspaceBounds();
-      if(!b.canSplit || workspaceLayout.collapsed) return;
-      update({split:Math.max(b.low,Math.min(b.high,Math.round(value)))});
-    };
-    split.addEventListener("keydown", event => {
-      const b = workspaceBounds();
-      const current = Number(split.getAttribute("aria-valuenow"));
-      const values = {ArrowLeft:current-2,ArrowRight:current+2,Home:b.low,End:b.high};
-      // A focused separator must not dispatch the global Space/Start shortcut.
-      if(event.key === " " || event.key === "Enter" || Object.hasOwn(values,event.key)){
-        event.preventDefault(); event.stopPropagation();
-        if(Object.hasOwn(values,event.key)) resizeTo(values[event.key]);
+    split.addEventListener("keydown",event=>{
+      const b=workspaceBounds(),current=Number(split.getAttribute("aria-valuenow"));
+      const values={ArrowLeft:current-2,ArrowRight:current+2,Home:b.low,End:b.high};
+      if(event.key===" "||event.key==="Enter"||Object.hasOwn(values,event.key)){
+        event.preventDefault();event.stopPropagation();
+        if(Object.hasOwn(values,event.key)){
+          const value=resizeValue(values[event.key]);
+          if(value!==null)void persistWorkspaceLayout({split:value});
+        }
       }
     });
-    let pointer = null;
-    split.addEventListener("pointerdown", event => {
-      if(event.button !== 0 || !OMJN.hasOperatorOwnership() || pointer !== null) return;
-      event.preventDefault(); split.focus(); pointer = event.pointerId;
+    let pointer=null,dragStart=null;
+    split.addEventListener("pointerdown",event=>{
+      if(event.button!==0||!OMJN.hasOperatorOwnership()||pointer!==null||workspaceMutations)return;
+      event.preventDefault();split.focus();pointer=event.pointerId;dragStart=workspaceLayout.split;workspacePreview=true;
       split.setPointerCapture(pointer);
     });
-    split.addEventListener("pointermove", event => {
-      if(event.pointerId !== pointer) return;
-      const rect = workspaceById("operatorWorkspaceBody").getBoundingClientRect();
-      resizeTo((event.clientX - rect.left - 12) / Math.max(1,workspaceBounds().width) * 100);
+    split.addEventListener("pointermove",event=>{
+      if(event.pointerId!==pointer)return;
+      const rect=workspaceById("operatorWorkspaceBody").getBoundingClientRect();
+      const value=resizeValue((event.clientX-rect.left-12)/Math.max(1,workspaceBounds().width)*100);
+      if(value!==null){workspaceLayout={...workspaceLayout,split:value};renderWorkspaceLayout();}
     });
-    for(const type of ["pointerup","pointercancel","lostpointercapture"]) split.addEventListener(type, event => {
-      if(event.pointerId === pointer) pointer = null;
+    for(const type of ["pointerup","pointercancel","lostpointercapture"])split.addEventListener(type,event=>{
+      if(event.pointerId!==pointer)return;
+      const value=workspaceLayout.split,initial=dragStart;
+      pointer=null;dragStart=null;workspacePreview=false;
+      if(type==="pointerup"&&value!==initial&&OMJN.hasOperatorOwnership())void persistWorkspaceLayout({split:value});
+      else{workspaceLayout=decodeWorkspace(workspaceRecord.lastUsed.operator);renderWorkspaceLayout();}
     });
-    const collapse = workspaceById("btnWorkspaceCollapse");
-    collapse.addEventListener("click", () => update({collapsed:!workspaceLayout.collapsed}));
-    workspaceById("workspaceCollapse").addEventListener("change", event => update({collapsed:event.target.checked}));
-    workspaceById("workspaceSplit").addEventListener("input", event => update({split:Number(event.target.value)}));
-    workspaceById("workspaceDensity").addEventListener("change", event => update({density:event.target.value}));
-    const reset = workspaceById("btnWorkspaceLayoutReset");
-    reset.addEventListener("click", () => update({split:65,collapsed:false,density:"normal"}));
+    const collapse=workspaceById("btnWorkspaceCollapse");
+    collapse.addEventListener("click",()=>void persistWorkspaceLayout({collapsed:!workspaceLayout.collapsed}));
+    workspaceById("workspaceCollapse").addEventListener("change",event=>void persistWorkspaceLayout({collapsed:event.target.checked}));
+    const range=workspaceById("workspaceSplit");
+    range.addEventListener("input",event=>{
+      if(!OMJN.hasOperatorOwnership())return;
+      workspacePreview=true;workspaceLayout={...workspaceLayout,split:Number(event.target.value)};renderWorkspaceLayout();
+    });
+    range.addEventListener("change",event=>{workspacePreview=false;void persistWorkspaceLayout({split:Number(event.target.value)});});
+    const cancelRange=()=>{if(workspacePreview&&pointer===null){workspacePreview=false;workspaceLayout=decodeWorkspace(workspaceRecord.lastUsed.operator);renderWorkspaceLayout();}};
+    range.addEventListener("pointercancel",cancelRange);range.addEventListener("blur",cancelRange);
+    workspaceById("workspaceDensity").addEventListener("change",event=>void persistWorkspaceLayout({density:event.target.value}));
+    const reset=workspaceById("btnWorkspaceLayoutReset");
+    reset.addEventListener("click",()=>{
+      if(!OMJN.hasOperatorOwnership())return;
+      const raw=workspaceRaw,invalid=workspaceInvalid;
+      if(raw===undefined){workspaceStatus("Layout storage unavailable; reset cannot be verified.",true);return;}
+      if(!confirm(invalid?"Replace the unreadable layout record with defaults? Saved workspaces in that record may be lost. Show, media and theme are unchanged.":"Reset current layout to defaults? Named workspaces, theme and show are unchanged."))return;
+      void mutateWorkspace(record=>{record.lastUsed.operator=encodeWorkspace(workspaceDefaults());},{resetRaw:raw,message:"Workspace layout reset."});
+    });
+    const presetSelect=workspaceById("workspacePreset"),nameInput=workspaceById("workspacePresetName");
+    presetSelect.addEventListener("change",()=>{
+      nameInput.value=workspaceRecord.named.find(p=>p.id===presetSelect.value)?.name||"";
+      for(const id of ["btnWorkspaceLoadPreset","btnWorkspaceRenamePreset","btnWorkspaceUpdatePreset","btnWorkspaceDeletePreset"])workspaceById(id).disabled=!presetSelect.value;
+    });
+    workspaceById("btnWorkspaceSavePreset").addEventListener("click",()=>{
+      const name=nameInput.value,operator=encodeWorkspace(workspaceLayout),theme=document.body.dataset.workspaceTheme;
+      void mutateWorkspace(record=>{
+        if(record.named.length>=WORKSPACE_PRESET_LIMIT)throw Error("Workspace limit reached (20). Delete a saved workspace first.");
+        const preset={id:OMJN.uid("layout"),name:checkedWorkspaceName(name,record),operator,theme};
+        record.named.push(preset);return {selected:preset.id};
+      },{message:"Named workspace saved."});
+    });
+    workspaceById("btnWorkspaceLoadPreset").addEventListener("click",()=>{
+      const id=presetSelect.value,applyTheme=workspaceById("workspaceApplyTheme").checked;
+      void mutateWorkspace(record=>{
+        const preset=workspaceNamed(record,id);
+        record.lastUsed.operator={...preset.operator};return {selected:id,theme:preset.theme};
+      },{message:"Named layout applied.",theme:outcome=>applyTheme?outcome.theme:null});
+    });
+    workspaceById("btnWorkspaceRenamePreset").addEventListener("click",()=>{
+      const id=presetSelect.value,name=nameInput.value;
+      void mutateWorkspace(record=>{workspaceNamed(record,id).name=checkedWorkspaceName(name,record,id);return {selected:id};},{message:"Named workspace renamed."});
+    });
+    workspaceById("btnWorkspaceUpdatePreset").addEventListener("click",()=>{
+      const id=presetSelect.value,prior=workspaceRecord.named.find(p=>p.id===id);
+      if(!prior||!confirm("Overwrite saved workspace "+prior.name+" with the current layout and theme?"))return;
+      const operator=encodeWorkspace(workspaceLayout),theme=document.body.dataset.workspaceTheme,expected=JSON.stringify(prior);
+      void mutateWorkspace(record=>{
+        const preset=workspaceNamed(record,id);
+        if(JSON.stringify(preset)!==expected)throw Error("Saved workspace changed; review before overwriting.");
+        preset.operator=operator;preset.theme=theme;return {selected:id};
+      },{message:"Named workspace updated."});
+    });
+    workspaceById("btnWorkspaceDeletePreset").addEventListener("click",()=>{
+      const id=presetSelect.value,prior=workspaceRecord.named.find(p=>p.id===id);
+      if(!prior||!confirm("Delete saved workspace "+prior.name+"? Current layout and show are unchanged."))return;
+      const expected=JSON.stringify(prior);
+      void mutateWorkspace(record=>{
+        if(JSON.stringify(workspaceNamed(record,id))!==expected)throw Error("Saved workspace changed; review before deleting.");
+        record.named=record.named.filter(p=>p.id!==id);return {selected:""};
+      },{message:"Named workspace deleted."});
+    });
     const details = workspaceById("btnWorkspaceDetails");
     details.addEventListener("click", () => {
       if(!OMJN.hasOperatorOwnership()) return;
@@ -8659,7 +8883,10 @@ function start(){
     window.addEventListener("resize",scheduleWorkspaceLayout);
     const observer = new ResizeObserver(scheduleWorkspaceLayout);
     for(const id of ["operatorWorkspaceBody","operatorWorkspaceHeader","operatorTransport","queueUndoNotice","lastCallPrompt","operatorRefreshDock"]) observer.observe(workspaceById(id));
-    renderWorkspaceLayout();
+    syncWorkspacePreferences(true);
+    window.addEventListener("storage",event=>{if(event.key===WORKSPACE_LAYOUT_KEY||event.key===null)syncWorkspacePreferences();});
+    window.addEventListener("focus",()=>syncWorkspacePreferences());
+    window.addEventListener("pageshow",()=>syncWorkspacePreferences());
   }
 
 function bind(){

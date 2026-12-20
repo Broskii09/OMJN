@@ -15,6 +15,7 @@
     <div id="operatorRefreshDock"></div>
     <div class="container operatorWorkspace">
         <header id="operatorWorkspaceHeader" class="card operatorWorkspaceHeader">
+            <div id="workspaceLayoutNotice" class="small" role="status" aria-live="polite" hidden></div>
             <div class="operatorHeaderPrimary">
                     <h2 class="operatorHeaderTitle">
                         <span>OMJN — Operator</span>
@@ -1008,7 +1009,7 @@
                             </section>
                             <section class="settingsPanel" data-panel="workspace" hidden>
                                 <h3 class="subhead">Workspace layout</h3>
-                                <div class="small">Adjust this Operator window without changing the show. Layout persistence and named presets are not enabled in this layout increment.</div>
+                                <div class="small">Layout preferences are saved locally and restored on restart. They never change the show or audio. Layout and shared theme are separate preference operations.</div>
                                 <div class="workspaceLayoutFields" style="margin-top:12px;">
                                     <div class="field">
                                         <label for="workspaceDensity">Queue density</label>
@@ -1025,6 +1026,19 @@
                                     </div>
                                     <label class="row"><input id="workspaceCollapse" type="checkbox" /> Collapse Live Control</label>
                                     <div><button type="button" id="btnWorkspaceLayoutReset" class="btn small">Reset layout</button></div>
+                                    <div class="small" id="workspaceLayoutStatus" role="status" aria-live="polite"></div>
+                                    <h3 class="subhead">Named workspaces</h3>
+                                    <div class="field"><label for="workspacePresetName">Workspace name</label><input id="workspacePresetName" type="text" maxlength="64" autocomplete="off" /></div>
+                                    <div class="field"><label for="workspacePreset">Saved workspace</label><select id="workspacePreset"><option value="">Choose a workspace</option></select></div>
+                                    <label class="row"><input type="checkbox" id="workspaceApplyTheme" checked /> Also apply saved shared theme (separate save)</label>
+                                    <div class="row" style="flex-wrap:wrap">
+                                        <button type="button" class="btn small" id="btnWorkspaceSavePreset">Save new</button>
+                                        <button type="button" class="btn small" id="btnWorkspaceLoadPreset">Apply</button>
+                                        <button type="button" class="btn small" id="btnWorkspaceRenamePreset">Rename</button>
+                                        <button type="button" class="btn small" id="btnWorkspaceUpdatePreset">Update from current</button>
+                                        <button type="button" class="btn small danger" id="btnWorkspaceDeletePreset">Delete</button>
+                                    </div>
+                                    <div class="small" id="workspacePresetThemeStatus" role="status" aria-live="polite"></div>
                                     <div class="small">Drag the separator or use Left/Right, Home and End while focused. The layout stacks when both panes cannot fit. The transport and timer controls remain available when Live Control is collapsed.</div>
                                 </div>
                             </section>
