@@ -6284,16 +6284,29 @@ function renderKPIs(nowMs = Date.now()){
     }
   }
 
-  let operationNotice = null;
-  let operationNoticeTimer = null;
+  const routineNotices=[];
+  const ROUTINE_NOTICE_LIMIT=4; // provisional bounded capacity; keep existing seven-second lifetime
+  function removeRoutineNotice(notice){
+    clearTimeout(notice.timer);
+    const index=routineNotices.indexOf(notice);
+    if(index>=0)routineNotices.splice(index,1);
+    notice.node.remove();
+    const rail=document.getElementById("operatorRoutineNotices");
+    if(rail)rail.hidden=!routineNotices.length;
+  }
+  function clearRoutineNotices(){for(const notice of [...routineNotices])removeRoutineNotice(notice);}
   function toast(message, {tone="good"} = {}){
-    operationNotice = {message:String(message),tone};
-    clearTimeout(operationNoticeTimer);
-    renderStatusBanner();
-    const notice = operationNotice;
-    operationNoticeTimer = setTimeout(() => {
-      if(operationNotice === notice){ operationNotice = null; renderStatusBanner(); }
-    }, 7000);
+    const rail=document.getElementById("operatorRoutineNotices");
+    if(!rail)return;
+    const node=document.createElement("div");node.className="routineNotice";node.dataset.tone=tone;
+    const label=document.createElement("span");label.setAttribute("role","status");label.textContent=String(message);
+    const dismiss=document.createElement("button");dismiss.type="button";dismiss.className="btn tiny";dismiss.textContent="Dismiss";dismiss.setAttribute("aria-label","Dismiss notice: "+String(message));
+    node.append(label,dismiss);
+    const notice={node,timer:0};
+    dismiss.addEventListener("click",()=>removeRoutineNotice(notice));
+    if(routineNotices.length>=ROUTINE_NOTICE_LIMIT)removeRoutineNotice(routineNotices[0]);
+    routineNotices.push(notice);rail.hidden=false;rail.appendChild(node);
+    notice.timer=setTimeout(()=>removeRoutineNotice(notice),7000);
   }
 
   let lastClockTimerSample=null, clockRecovery=null;
@@ -6400,7 +6413,7 @@ function renderKPIs(nowMs = Date.now()){
     if(persistence.load === "replaced") els.statusBanner.appendChild(mk("Invalid saved state replaced — original preserved", "warn"));
     if(persistence.backup === "failed" || persistence.backup === "skipped") els.statusBanner.appendChild(mk("Recovery backup not updated", "warn"));
     els.statusBanner.appendChild(mk(`Queue: ${activeCount} active • ${doneCount} completed`));
-    if(operationNotice) els.statusBanner.appendChild(mk(operationNotice.message, operationNotice.tone));
+    // Persistent faults stay independent of the dismissible routine rail.
   }
 
   
@@ -6850,6 +6863,7 @@ function renderKPIs(nowMs = Date.now()){
 
 function renderTimerLine(){
     if(!els.timerLine) return;
+    OMJN.updateWarningOutline(els.timerLine.closest('.timerReadoutBlock'),state);
     const cur = OMJN.computeCurrent(state);
     const t = OMJN.computeTimer(state);
     const liveish = !!cur && (state.phase === "LIVE" || state.phase === "PAUSED");
@@ -7114,6 +7128,12 @@ function render(options = {}){
     const lineup = OMJN.buildHouseBandLineupFromSelections(state, selections);
 
     if(hbBuildCtx && hbBuildCtx.mode === "edit" && hbBuildCtx.slotId){
+      if(isLiveishState(state)&&state.currentSlotId===hbBuildCtx.slotId){
+        const current=OMJN.computeCurrent(state);
+        if(JSON.stringify(current?.hbSelections||{})!==JSON.stringify(selections)||JSON.stringify(current?.hbLineup||[])!==JSON.stringify(lineup)){
+          if(!confirmOwnerIntent("Replace the on-air House Band lineup?"))return;
+        }
+      }
       const saved = updateState(s => {
         const slot = (s.queue || []).find(x => x && x.id === hbBuildCtx.slotId);
         if(!slot) return;
@@ -9489,7 +9509,7 @@ els.showTitle.addEventListener("input", () => {
       closeSettingsModal();
       closeCrowdEditor(true);
       closeTimerUpModal();
-      operationNotice = null;
+      clearRoutineNotices();
       hideQueueUndoNotice();
       selectedId = null;
       state = OMJN.loadState({freshOwner:true});

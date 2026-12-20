@@ -2316,8 +2316,11 @@ els.refresh.addEventListener("click", refreshFromDrive);
     const accept=document.createElement("button");accept.type="button";accept.className="btn small good";accept.id="sbOperatorConfirm";accept.textContent="Confirm";
     const cancel=document.createElement("button");cancel.type="button";cancel.className="btn small";cancel.id="sbOperatorCancel";cancel.textContent="Cancel";
     rail.append(summary,accept,cancel);
+    for(const button of [accept,cancel])button.addEventListener("keydown",e=>{
+      if(e.key===" "||e.key==="Enter")e.stopPropagation();
+    });
     // Flow placement: never show a modal over audio controls or Stop All.
-    const anchor=document.getElementById("sbShowStatus")||document.getElementById("sbOperatorCommandStatus");
+    const anchor=document.querySelector(".sbTransportRow")||document.getElementById("sbShowStatus");
     anchor.insertAdjacentElement("afterend",rail);
     pendingOperatorConfirmation={result,cmd,payload,request};
     showOperatorCommandStatus("Operator confirmation required — approve the exact action or cancel.");
@@ -2746,7 +2749,9 @@ initEmbeds();
     // Timer
     if(els.timer && typeof OMJN !== "undefined" && OMJN && typeof OMJN.computeTimer === "function" && typeof OMJN.formatMMSS === "function"){
       const t = timer || OMJN.computeTimer(state) || {};
-      els.timer.textContent = OMJN.formatMMSS(t.remainingMs || 0);
+      const text=OMJN.formatMMSS(t.remainingMs || 0);
+      if(els.timer.textContent!==text)els.timer.textContent=text;
+      OMJN.updateWarningOutline(els.timer,state);
     }
   }
 

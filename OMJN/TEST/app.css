@@ -6322,3 +6322,39 @@ body.operatorPage[data-workspace-last-call-sticky="true"] .operatorWorkspace > #
   .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qNotesSub{grid-column:1 / -1;grid-row:4;}
   .operatorPage #queue .paperSlotEmpty:not(.isEditing) .qMain{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);align-items:center;}
 }
+
+/* A1 shared warning outline: use the canonical elapsed phase, not the
+   time a tab happened to add a CSS class. Preserve Viewer cue composition. */
+#vMainCard[data-omjn-warning]:is(.cue-warn,.cue-final,.cue-overtime),
+#vMainCard[data-omjn-warning]:is(.cue-warn,.cue-final,.cue-overtime) .vTimer{
+  animation-duration:var(--omjn-warning-cycle,var(--pulseDur));
+  animation-delay:var(--omjn-warning-delay,0ms);
+  animation-play-state:paused;
+}
+.operatorPage .timerReadoutBlock[data-omjn-warning="warn"],
+.soundboardPage #sbTimer[data-omjn-warning="warn"]{--cueRGB:255,191,0;}
+.operatorPage .timerReadoutBlock[data-omjn-warning="final"],
+.soundboardPage #sbTimer[data-omjn-warning="final"]{--cueRGB:255,0,140;}
+.operatorPage .timerReadoutBlock[data-omjn-warning="overtime"],
+.soundboardPage #sbTimer[data-omjn-warning="overtime"]{--cueRGB:255,53,53;}
+.operatorPage .timerReadoutBlock[data-omjn-warning],
+.soundboardPage #sbTimer[data-omjn-warning]{
+  outline:1px solid rgba(var(--cueRGB),.82);
+  animation:omjnWorkspaceOutline var(--omjn-warning-cycle,1400ms) ease-out var(--omjn-warning-delay,0ms) infinite paused;
+}
+@keyframes omjnWorkspaceOutline{
+  0%{outline-width:1px;outline-offset:0;outline-color:rgba(var(--cueRGB),0);}
+  10%{outline-color:rgba(var(--cueRGB),.82);}
+  48%,100%{outline-width:4px;outline-offset:2px;outline-color:rgba(var(--cueRGB),0);}
+}
+@media(prefers-reduced-motion:reduce){
+  .operatorPage .timerReadoutBlock[data-omjn-warning],
+  .soundboardPage #sbTimer[data-omjn-warning]{animation:none;outline:2px solid rgba(var(--cueRGB),.85);}
+}
+/* Normal-flow feedback only: never a floating layer above transport/audio. */
+#operatorRoutineNotices:not([hidden]){display:flex;flex-wrap:wrap;gap:4px;min-width:0;}
+#operatorRoutineNotices .routineNotice{display:flex;align-items:center;gap:6px;flex:1 1 220px;min-width:0;max-width:100%;padding:3px 6px;border:1px solid var(--border,rgba(128,128,128,.5));border-radius:6px;font-size:12px;}
+#operatorRoutineNotices .routineNotice span{min-width:0;flex:1;overflow-wrap:anywhere;}
+#operatorRoutineNotices .routineNotice .btn{flex:none;padding:3px 6px;min-height:28px;}
+#sbOperatorConfirmation{width:100%;min-width:0;margin-top:6px;}
+#sbOperatorConfirmation span{min-width:0;overflow-wrap:anywhere;}

@@ -1753,7 +1753,7 @@ function houseBandActiveMembersByCategory(state){
     return state.queue.find(s=>s.id===state.currentSlotId) || null;
   }
 
-  function computeTimer(state){
+  function computeTimer(state, sampledAt=now()){
     const current = computeCurrent(state);
     if(!current) return { elapsedMs:0, durationMs:0, remainingMs:0, overtimeMs:0, running:false };
 
@@ -1762,13 +1762,66 @@ function houseBandActiveMembersByCategory(state){
     let elapsedMs = state.timer.elapsedMs || 0;
 
     if(state.timer.running && state.timer.startedAt){
-      elapsedMs += Math.max(0, now() - state.timer.startedAt);
+      elapsedMs += Math.max(0, sampledAt - state.timer.startedAt);
     }
     if(elapsedMs < 0) elapsedMs = 0;
 
     const remainingMs = untimed ? 0 : Math.max(durationMs - elapsedMs, 0);
     const overtimeMs  = untimed ? 0 : Math.max(elapsedMs - durationMs, 0);
     return { elapsedMs, durationMs, remainingMs, overtimeMs, running: !!state.timer.running, untimed };
+  }
+
+  // Warning phase is a read-only projection of the existing canonical timer.
+  // No per-window animation epoch, persisted phase, or timer mutation.
+  function getWarningPhase(state, sampledAt=now()){
+    if(!state || !["LIVE","PAUSED"].includes(state.phase) || !state.currentSlotId || !Array.isArray(state.queue) || !state.timer)return null;
+    const current=computeCurrent(state);
+    if(!current || isAdSlotType(current.slotTypeId))return null;
+    const timer=computeTimer(state,sampledAt);
+    if(timer.untimed || !Number.isFinite(timer.durationMs) || timer.durationMs<=0 || !Number.isFinite(timer.elapsedMs))return null;
+    const threshold=(value,fallback)=>{const n=Number(value??fallback)*1000;return Number.isFinite(n)?Math.max(0,n):fallback*1000;};
+    const period=(value,fallback)=>{const n=Number(value)*1000;return Number.isFinite(n)&&n>0?n:fallback;};
+    const warn=threshold(state.viewerPrefs?.warnAtSec,120),final=threshold(state.viewerPrefs?.finalAtSec,30);
+    const cues=state.settings?.viewerCues||{};
+    let kind,entry,cycleMs;
+    if(timer.remainingMs<=0){kind="overtime";entry=timer.durationMs;cycleMs=840;}
+    else if(timer.remainingMs<=final){kind="final";entry=Math.max(0,timer.durationMs-final);cycleMs=period(cues.finalDurSec,1400);}
+    else if(timer.remainingMs<=warn){kind="warn";entry=Math.max(0,timer.durationMs-warn);cycleMs=period(cues.warnDurSec,3200);}
+    else return null;
+    const ageMs=Math.max(0,timer.elapsedMs-entry);
+    return {kind,slotId:current.id,cycleMs,ageMs,phaseMs:ageMs%cycleMs,running:timer.running};
+  }
+
+  const warningPainters=new WeakMap();
+  function clearWarningOutline(node){
+    if(!node)return;
+    const painter=warningPainters.get(node);
+    if(painter?.frame)cancelAnimationFrame(painter.frame);
+    warningPainters.delete(node);
+    if(node.hasAttribute("data-omjn-warning"))node.removeAttribute("data-omjn-warning");
+    node.style.removeProperty("--omjn-warning-cycle");
+    node.style.removeProperty("--omjn-warning-delay");
+  }
+  function updateWarningOutline(node,state){
+    if(!node)return;
+    let painter=warningPainters.get(node);
+    if(!painter){painter={state,frame:0};warningPainters.set(node,painter);}
+    painter.state=state;
+    function paint(){
+      if(warningPainters.get(node)!==painter)return;
+      const projection=getWarningPhase(painter.state);
+      if(!projection){clearWarningOutline(node);return;}
+      if(node.dataset.omjnWarning!==projection.kind)node.dataset.omjnWarning=projection.kind;
+      const cycle=projection.cycleMs+"ms",delay=(-projection.phaseMs)+"ms";
+      if(node.style.getPropertyValue("--omjn-warning-cycle")!==cycle)node.style.setProperty("--omjn-warning-cycle",cycle);
+      if(node.style.getPropertyValue("--omjn-warning-delay")!==delay)node.style.setProperty("--omjn-warning-delay",delay);
+      // Existing role render ticks resample after late join, resume or visibility changes.
+      // Only a visible running warning needs frame-by-frame outline updates.
+      const animate=projection.running&&!document.hidden&&!window.matchMedia("(prefers-reduced-motion: reduce)").matches&&node.isConnected;
+      if(!animate && painter.frame){cancelAnimationFrame(painter.frame);painter.frame=0;}
+      if(animate&&!painter.frame)painter.frame=requestAnimationFrame(()=>{painter.frame=0;paint();});
+    }
+    paint();
   }
 
   // ---- IndexedDB helpers for assets (compressed images) ----
@@ -2628,7 +2681,7 @@ async function loadBitmapFromFile(f){
 
     
 
-    computeNextTwo, computeNextThree, computeCurrent, computeTimer,
+    computeNextTwo, computeNextThree, computeCurrent, computeTimer, getWarningPhase, updateWarningOutline, clearWarningOutline,
     openAssetDB, putAsset, getAsset, listAssetKeys, deleteAsset, compressImageFile, mediaReferences,
     showArchiveCodec, freezeArchiveShow, prepareSafeArchiveRestore, stageArchiveAssets, restoreShowArchive, getStorageCapacity,
     formatMMSS, sanitizeText, applyThemeToDocument,

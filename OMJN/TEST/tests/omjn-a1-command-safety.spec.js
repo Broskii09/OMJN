@@ -119,3 +119,26 @@ test("A1-S validated JSON import cancellation preserves exact state and history"
   expect(await raw(page)).toEqual(before);
   expect(errors).toEqual([]);
 });
+
+test("A1-S optional Start disabled still enforces mandatory early End and single-use reset",async({page,context})=>{
+  const errors=await setup(page);
+  // Explicit saved preference through existing UI, not a protocol bypass.
+  await page.locator("#btnSettings").click();
+  await page.locator("#startGuard").uncheck();
+  await page.locator("#endGuard").uncheck();
+  await page.locator("#btnCloseSettings").click();
+  const viewer=await context.newPage();
+  try{
+    await viewer.goto("viewer.html");
+    expect((await send(viewer,"OPERATOR_START")).status).toBe("applied");
+    const early=await send(viewer,"OPERATOR_END_TO_SPLASH");
+    expect(early.status).toBe("confirmation-required");
+    const reset=await send(viewer,"OPERATOR_RESET_TIMER");
+    expect(reset.status).toBe("confirmation-required");
+    expect((await send(viewer,"OPERATOR_RESET_TIMER",null,approval(reset))).status).toBe("applied");
+    const after=await raw(page);
+    expect((await send(viewer,"OPERATOR_RESET_TIMER",null,approval(reset))).status).toBe("rejected");
+    expect(await raw(page)).toEqual(after);
+  }finally{await viewer.close();}
+  expect(errors).toEqual([]);
+});
