@@ -2330,14 +2330,16 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     await expect.poll(()=>page.evaluate(()=>window.__audioProbe.disconnects)).toBe(32);
     await settingsWithActivationEvidence(page,testInfo);await inventory(page,"Active audio nodes: 0");
   });
-  test("repeated real Web Audio playback releases source nodes and retains one decoded cache entry",async({page})=>{
+  test("repeated real Web Audio playback releases source nodes and retains one decoded cache entry",async({page},testInfo)=>{
     test.setTimeout(120000);
+    await isolateLocalAudioMusicProviders(page.context());
+    await watchAudioActivation(page);
     await watchAudio(page);
     let downloads=0;
     await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"QA tone",url:"./qa-tone.wav",mimeType:"audio/wav",modifiedTime:"soak-v1"}]}]}}));
     await page.route("**/qa-tone.wav",r=>{downloads++;return r.fulfill({contentType:"audio/wav",body:tone()});});
     await page.goto("soundboard.html");await expect(page.locator("#sbPads")).toContainText("QA tone");
-    await settings(page);await check(page,"Verified playable cache: 1/1");await page.locator("#sbSettingsClose").click();
+    await settingsWithActivationEvidence(page,testInfo);await check(page,"Verified playable cache: 1/1");await page.locator("#sbSettingsClose").click();
     const initial=downloads;
     const cycles=Number(process.env.OMJN_AUDIO_SOAK_CYCLES||24);
     test.setTimeout(Math.max(120000,cycles*2500));

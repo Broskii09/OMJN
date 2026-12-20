@@ -137,6 +137,7 @@ test.describe("A1 E02-04 native emulated touch and Settings",()=>{
       expect(geometry.modal.right).toBeLessThanOrEqual(geometry.viewport.width+1);
       expect(geometry.panel.left).toBeGreaterThanOrEqual(-1);
       expect(geometry.panel.right).toBeLessThanOrEqual(geometry.viewport.width+1);
+      if(tab==="Timer"||tab==="Advanced")expect(geometry.scrollWidth,tab+" horizontal overflow").toBeLessThanOrEqual(geometry.clientWidth+2);
       const name=(theme==="dark"?"touch-settings-":"light-touch-settings-")+tab;
       await testInfo.attach(name+"-geometry",{body:JSON.stringify(geometry,null,2),contentType:"application/json"});
       await testInfo.attach(name,{body:await page.screenshot({animations:"disabled"}),contentType:"image/png"});
@@ -450,5 +451,49 @@ test("A1-M external layout change waits for an open inline draft and never disca
     await expect(page.locator("#operatorLivePanel")).toBeHidden();
     expect((await projection(page)).slice(0,4)).toEqual(before.slice(0,4));
   }finally{await other.close();}
+  expect(errors).toEqual([]);
+});
+
+test("A1-M separately reported theme failure preserves the successful layout and other scoped preferences",async({page})=>{
+  const errors=await setup(page),before=await projection(page);
+  const sentinels=await page.evaluate(()=>{
+    const values={"sb.ui.v1":'{"compact":true,"stickyControls":false,"repeatClickLayers":true}',"sb.embedWidth.v1":"517"};
+    for(const [key,value] of Object.entries(values))localStorage.setItem(OMJN.scopedKey(key),value);
+    return values;
+  });
+  await openOperatorAdvancedSettings(page);
+  await page.locator("#workspaceTheme").selectOption("light");
+  await expect(page.locator("body")).toHaveAttribute("data-workspace-theme","light");
+  await page.getByRole("tab",{name:"Workspace",exact:true}).click();
+  await page.locator("#workspaceDensity").selectOption("compact");
+  await expect.poll(async()=> (await savedWorkspace(page)).lastUsed.operator.density).toBe("compact");
+  await page.locator("#workspacePresetName").fill("Light stage");
+  await page.locator("#btnWorkspaceSavePreset").click();
+  await expect.poll(async()=> (await savedWorkspace(page)).named[0]?.theme).toBe("light");
+  await page.getByRole("tab",{name:"Advanced",exact:true}).click();
+  await page.locator("#workspaceTheme").selectOption("dark");
+  await expect(page.locator("body")).toHaveAttribute("data-workspace-theme","dark");
+  const priorTheme=await page.evaluate(()=>localStorage.getItem(OMJN.scopedKey("workspace.appearance.v1")));
+  await page.getByRole("tab",{name:"Workspace",exact:true}).click();
+  await page.locator("#workspaceDensity").selectOption("spacious");
+  await expect.poll(async()=> (await savedWorkspace(page)).lastUsed.operator.density).toBe("spacious");
+  await page.locator("#workspaceApplyTheme").check();
+  await page.evaluate(()=>{
+    const set=Storage.prototype.setItem;
+    window.__qaRestoreAppearanceWrite=()=>{Storage.prototype.setItem=set;};
+    Storage.prototype.setItem=function(k,v){if(k===OMJN.scopedKey("workspace.appearance.v1"))throw new DOMException("QA","QuotaExceededError");return set.call(this,k,v);};
+  });
+  try{
+    await page.locator("#btnWorkspaceLoadPreset").click();
+    await expect(page.locator("#workspacePresetThemeStatus")).toContainText("shared theme not saved");
+    expect((await savedWorkspace(page)).lastUsed.operator.density).toBe("compact");
+    await expect(page.locator("body")).toHaveAttribute("data-workspace-theme","dark");
+    expect(await page.evaluate(()=>localStorage.getItem(OMJN.scopedKey("workspace.appearance.v1")))).toBe(priorTheme);
+  }finally{await page.evaluate(()=>window.__qaRestoreAppearanceWrite());}
+  await page.locator("#btnWorkspaceLoadPreset").click();
+  await expect(page.locator("#workspacePresetThemeStatus")).toContainText("shared theme saved separately");
+  await expect(page.locator("body")).toHaveAttribute("data-workspace-theme","light");
+  expect((await projection(page)).slice(0,4)).toEqual(before.slice(0,4));
+  expect(await page.evaluate(keys=>Object.fromEntries(keys.map(key=>[key,localStorage.getItem(OMJN.scopedKey(key))])),Object.keys(sentinels))).toEqual(sentinels);
   expect(errors).toEqual([]);
 });

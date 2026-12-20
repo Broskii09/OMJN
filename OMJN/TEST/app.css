@@ -6361,3 +6361,19 @@ body.operatorPage[data-workspace-last-call-sticky="true"] .operatorWorkspace > #
 
 #operatorRoutineNotices .routineNotice[data-tone="bad"]{border-color:var(--danger,#ff6b6b);}
 #operatorRoutineNotices .routineNotice[data-tone="warn"]{border-color:var(--warn,#ffc15b);}
+
+/* A1-V measured constrained Settings correction. Preserve all controls. */
+@media(max-width:640px){
+  #settingsModal .settingsPanel :is(.row,.slotTypesEditor,.slotTypeRow,.field){min-width:0;max-width:100%;}
+  #settingsModal .settingsPanel :is(.row,.field) > *{min-width:0;max-width:100%;}
+  #settingsModal .settingsPanel :is(.btn,.pill,.small,label,pre,.subhead){
+    min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;
+  }
+  #settingsModal .settingsPanel pre{white-space:pre-wrap;}
+  #settingsModal .settingsPanel .slotTypeRow{flex-wrap:wrap;align-items:flex-end;}
+  #settingsModal .settingsPanel .slotTypeRow > .field{flex:1 1 100px !important;width:auto !important;}
+  #settingsModal .settingsPanel .slotTypeDot{flex:0 0 14px;}
+  #settingsModal .settingsPanel :is(.siteUpdateSettingsRow,.lastCallSettingsRow) .btn{flex:1 1 100%;}
+  #settingsModal .settingsPanel [type="color"]{max-width:100%;}
+  #settingsModal :is([data-panel="timer"],[data-panel="viewer"],[data-panel="visualizer"]) .row.wrap{grid-template-columns:minmax(0,1fr);}
+}

@@ -2177,6 +2177,7 @@ setBgColor: document.getElementById("setBgColor"),
     left.appendChild(fJamCast);
     left.appendChild(fUrl);
     left.appendChild(fNotes);
+    if(slot.slotTypeId==="houseband"&&!isPaperPlaceholder(slot))left.appendChild(fHB);
     selType.addEventListener("change", syncSpecialFields);
     syncSpecialFields();
 
@@ -2726,19 +2727,24 @@ function escapeHtml(s){
     if(presets.length < 2) return;
     const idx = Math.max(0, presets.findIndex(p => p.id === cfg.activePresetId));
     const next = (idx + (dir > 0 ? 1 : -1) + presets.length) % presets.length;
-    const nextId = presets[next].id;
-    if(cfg.enabled&&isLiveishState(state)&&!confirmOwnerIntent('Switch the on-air crowd prompt to "'+String(presets[next].name||presets[next].title||"Next prompt")+'"?'))return;
-    if(!updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.activePresetId = nextId; }, { recordHistory:false })) return;
-    // If currently showing, restart timer on preset swap
-    scheduleCrowdAutoHide();
-    updateCrowdQuickButtons();
-    renderCrowdPromptPreview();
+    chooseCrowdPreset(presets[next].id);
+  }
+  function chooseCrowdPreset(id){
+    const cfg=getCrowdCfg(state),preset=cfg.presets?.find(p=>p.id===id);
+    const restore=()=>{if(els.setCrowdPreset)els.setCrowdPreset.value=cfg.activePresetId;};
+    if(!preset||id===cfg.activePresetId){restore();return false;}
+    if(cfg.enabled&&isLiveishState(state)&&!confirmOwnerIntent('Switch the on-air crowd prompt to "'+String(preset.name||preset.title||"Next prompt")+'"?')){restore();return false;}
+    if(!updateState(s=>{ensureCrowdDefaults(s);s.viewerPrefs.crowdPrompts.activePresetId=id;},{recordHistory:false})){restore();return false;}
+    scheduleCrowdAutoHide();updateCrowdQuickButtons();renderCrowdPromptPreview();return true;
   }
 
   function setCrowdEnabled(on){
-    if(on&&!getCrowdCfg(state).enabled&&isLiveishState(state)&&!confirmOwnerIntent("Show the selected crowd prompt on air?"))return;
-    if(!updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.enabled = !!on; }, { recordHistory:false })) return;
-    scheduleCrowdAutoHide();
+    if(on&&!getCrowdCfg(state).enabled&&isLiveishState(state)&&!confirmOwnerIntent("Show the selected crowd prompt on air?")){
+      if(els.setCrowdEnabled)els.setCrowdEnabled.checked=!!getCrowdCfg(state).enabled;
+      return false;
+    }
+    if(!updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.enabled = !!on; }, { recordHistory:false })) return false;
+    scheduleCrowdAutoHide();return true;
   }
 
   // Crowd prompt editor state
@@ -3918,7 +3924,11 @@ function escapeHtml(s){
       if(presets.length <= 1) return;
       const active = getActiveCrowdPreset(cfg);
       const label = active?.name || active?.title || "this prompt";
-      if(!confirm(`Delete "${label}"?`)) return;
+      const deletingIndex=presets.findIndex(p=>p.id===cfg.activePresetId);
+      const remaining=presets.filter(p=>p.id!==cfg.activePresetId);
+      const successor=remaining[Math.min(deletingIndex,remaining.length-1)];
+      const consequence=cfg.enabled&&isLiveishState(state)?' The visible prompt will switch to "'+String(successor?.name||successor?.title||"next prompt")+'".':"";
+      if(!confirmOwnerIntent('Delete "'+label+'"?'+consequence))return;
       const saved = updateState(s => {
         ensureCrowdDefaults(s);
         const cfg = s.viewerPrefs.crowdPrompts;
@@ -3943,8 +3953,7 @@ function escapeHtml(s){
     }
     if(els.setCrowdPreset){
       els.setCrowdPreset.addEventListener("change", () => {
-        const id = String(els.setCrowdPreset.value || "");
-        if(updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.activePresetId = id; }, { recordHistory:false })) scheduleCrowdAutoHide();
+        chooseCrowdPreset(String(els.setCrowdPreset.value || ""));
       });
     }
     if(els.btnCrowdSave) els.btnCrowdSave.addEventListener("click", saveCrowdPreset);
@@ -3970,6 +3979,8 @@ function escapeHtml(s){
       }
     }
 
+    const sponsorOnAir=()=>isLiveishState(state)&&!isAdSlotType(OMJN.computeCurrent(state)?.slotTypeId);
+    const approveSponsor=summary=>!sponsorOnAir()||confirmOwnerIntent(summary);
     async function handleSponsorUpload(file){
       if(!file) return;
       const operation = beginOperatorOperation();
@@ -3977,6 +3988,8 @@ function escapeHtml(s){
         const { blob, meta } = await OMJN.compressImageFile(file, { maxEdge: 1400, quality: 0.86, mime: "image/webp" });
         assertOperatorOperation(operation);
         if(!blob) return;
+        if(!approveSponsor("Show the new sponsor image on air?"))return;
+        assertOperatorOperation(operation);
         const assetId = OMJN.uid("sponsor");
         await stageOperatorAsset(operation, assetId, blob);
         assertOperatorOperation(operation);
@@ -3997,7 +4010,11 @@ function escapeHtml(s){
 
     if(els.setSponsorEnabled){
       els.setSponsorEnabled.addEventListener("change", () => {
-        updateState(s => { ensureSponsorBugDefaults(s); s.viewerPrefs.sponsorBug.enabled = !!els.setSponsorEnabled.checked; }, { recordHistory:false });
+        const enabled=!!els.setSponsorEnabled.checked;
+        if(enabled&&!state.viewerPrefs?.sponsorBug?.enabled&&!approveSponsor("Enable the sponsor image on air?")){
+          els.setSponsorEnabled.checked=false;return;
+        }
+        updateState(s => { ensureSponsorBugDefaults(s); s.viewerPrefs.sponsorBug.enabled = enabled; }, { recordHistory:false });
         updateSponsorPreviewAndStatus().catch(() => {});
       });
     }
@@ -4009,13 +4026,22 @@ function escapeHtml(s){
     }
     if(els.setSponsorSourceType){
       els.setSponsorSourceType.addEventListener("change", () => {
-        updateState(s => { ensureSponsorBugDefaults(s); s.viewerPrefs.sponsorBug.sourceType = els.setSponsorSourceType.value; }, { recordHistory:false });
+        const source=els.setSponsorSourceType.value,prior=state.viewerPrefs?.sponsorBug?.sourceType||"upload";
+        if(source===prior)return;
+        if(state.viewerPrefs?.sponsorBug?.enabled&&!approveSponsor("Change the on-air sponsor image source?")){
+          els.setSponsorSourceType.value=prior;return;
+        }
+        updateState(s => { ensureSponsorBugDefaults(s); s.viewerPrefs.sponsorBug.sourceType = source; }, { recordHistory:false });
         updateSponsorPreviewAndStatus().catch(() => {});
       });
     }
     if(els.setSponsorUrl){
       const onUrl = () => {
-        const v = String(els.setSponsorUrl.value || "").trim();
+        const v=String(els.setSponsorUrl.value||"").trim(),prior=String(state.viewerPrefs?.sponsorBug?.url||"");
+        if(v===prior)return; // change + blur must not issue a second commit or prompt
+        if(state.viewerPrefs?.sponsorBug?.enabled&&state.viewerPrefs.sponsorBug.sourceType==="url"&&!approveSponsor("Replace the on-air sponsor image URL?")){
+          els.setSponsorUrl.value=prior;return;
+        }
         updateState(s => { ensureSponsorBugDefaults(s); s.viewerPrefs.sponsorBug.url = v; }, { recordHistory:false });
         updateSponsorPreviewAndStatus().catch(() => {});
       };
@@ -4032,6 +4058,8 @@ function escapeHtml(s){
     }
     if(els.btnClearSponsorUpload){
       els.btnClearSponsorUpload.addEventListener("click", () => {
+        const sponsor=state.viewerPrefs?.sponsorBug;
+        if(sponsor?.enabled&&sponsor.sourceType==="upload"&&sponsor.uploadAssetId&&!approveSponsor("Remove the uploaded on-air sponsor image?"))return;
         updateState((s, afterCommit) => {
           ensureSponsorBugDefaults(s);
           const sb = s.viewerPrefs.sponsorBug;
@@ -4161,7 +4189,7 @@ function escapeHtml(s){
 
     if(els.btnResetSettings){
       els.btnResetSettings.addEventListener("click", () => {
-        if(!confirm("Reset settings (theme, cues, slot types) back to defaults?")) return;
+        if(!confirmOwnerIntent("Reset settings (theme, cues, slot types) back to defaults?")) return;
         updateState(s => {
           const d = OMJN.defaultState();
           s.settings = d.settings;
@@ -6982,12 +7010,18 @@ function render(options = {}){
 
   // ---- House Band Set Builder Modal ----
 
+  let hbBuildOriginalSelection=null;
+  function hbSelectionIdentity(draft){
+    return JSON.stringify(Object.entries(draft?.cats||{}).filter(([,value])=>value.enabled&&value.memberId)
+      .map(([key,value])=>[key,value.memberId]).sort(([a],[b])=>a.localeCompare(b)));
+  }
   function openHbBuildModal(ctx){
     // A nested builder is not an outside edit. Keep the outer draft until
     // its own explicit or legacy outside-save action, including after Cancel.
     cancelPendingOutsideEditSave();
     hbBuildCtx = ctx || { mode: "add" };
     hbBuildDraft = buildHbBuildDraftFromState(hbBuildCtx.slotId || null);
+    hbBuildOriginalSelection=hbSelectionIdentity(hbBuildDraft);
     if(!els.hbBuildModal) return;
     renderHbBuildModal();
     els.hbBuildModal.hidden = false;
@@ -6999,10 +7033,17 @@ function render(options = {}){
     const returnToEditor=hbBuildCtx?.mode==="edit"&&editingId===hbBuildCtx.slotId&&!els.hbBuildModal?.hidden&&OMJN.hasOperatorOwnership();
     hbBuildCtx = null;
     hbBuildDraft = null;
+    hbBuildOriginalSelection=null;
     if(!els.hbBuildModal) return;
     els.hbBuildModal.hidden = true;
-    document.body.classList.remove("modalOpen");
+    refreshModalOpenClass();
     if(returnToEditor)document.querySelector(".queueItem.isEditing [data-hb-set-edit]")?.focus();
+  }
+  function requestCloseHbBuildModal(){
+    if(els.hbBuildModal?.hidden)return;
+    if(hbBuildDraft&&hbSelectionIdentity(hbBuildDraft)!==hbBuildOriginalSelection&&
+       !confirm("Discard the unsaved House Band lineup changes? The outer performer draft will be kept."))return;
+    closeHbBuildModal();
   }
 
   function buildHbBuildDraftFromState(slotId){
@@ -7015,9 +7056,11 @@ function render(options = {}){
       const suggestedId = suggested?.member?.id || null;
       let enabled = !!suggestedId;
       let memberId = suggestedId;
-      if(existing && Object.prototype.hasOwnProperty.call(existing, cat.key)){
+      if(existing){
+        // An absent key in a saved lineup means not selected, rather than
+        // accepting a newly suggested player when opening an existing set.
         enabled = !!existing[cat.key];
-        memberId = existing[cat.key] || null;
+        memberId = existing[cat.key] || suggestedId;
       }
       draft.cats[cat.key] = { enabled, memberId, suggestedId };
     }
@@ -7134,6 +7177,10 @@ function render(options = {}){
     const lineup = OMJN.buildHouseBandLineupFromSelections(state, selections);
 
     if(hbBuildCtx && hbBuildCtx.mode === "edit" && hbBuildCtx.slotId){
+      const target=state.queue.find(slot=>slot.id===hbBuildCtx.slotId);
+      if(!target||target.slotTypeId!=="houseband"||isPaperPlaceholder(target)){
+        alert("The House Band set changed. Close this builder and edit the saved set again.");return;
+      }
       if(isLiveishState(state)&&state.currentSlotId===hbBuildCtx.slotId){
         const current=OMJN.computeCurrent(state);
         if(JSON.stringify(current?.hbSelections||{})!==JSON.stringify(selections)||JSON.stringify(current?.hbLineup||[])!==JSON.stringify(lineup)){
@@ -7149,8 +7196,9 @@ function render(options = {}){
         slot.hbLineup = lineup;
       });
       if(!saved) return;
+      // setState rendered the new committed lineup, including the still-open
+      // outer draft. Closing now restores focus to that rebuilt editor.
       closeHbBuildModal();
-      render();
       return;
     }
 
@@ -8419,8 +8467,7 @@ function updateAdPreview(){
 
   function resetShow(){
     if(!OMJN.hasOperatorOwnership()) return;
-    const ok = confirm("Start a new show? This clears the queue and undo/redo history after a successful save. Images stay in browser storage. Export the current show first if needed.");
-    if(!ok) return;
+    if(!confirmOwnerIntent("Start a new show? This clears the queue and undo/redo history after a successful save. Images stay in browser storage. Export the current show first if needed."))return;
     const fresh = OMJN.defaultState();
     // Preserve user configuration, but CLEAR both queues (performers + house band)
     // Preserve slot types + theme/prefs
@@ -9144,8 +9191,19 @@ toggleCustomAddFields();
 
 
     // House Band Set Builder modal
-    if(els.btnHbBuildClose) els.btnHbBuildClose.addEventListener("click", (e) => { e.preventDefault(); closeHbBuildModal(); });
-    if(els.btnHbBuildCancel) els.btnHbBuildCancel.addEventListener("click", (e) => { e.preventDefault(); closeHbBuildModal(); });
+    if(els.btnHbBuildClose) els.btnHbBuildClose.addEventListener("click", (e) => { e.preventDefault(); requestCloseHbBuildModal(); });
+    if(els.btnHbBuildCancel) els.btnHbBuildCancel.addEventListener("click", (e) => { e.preventDefault(); requestCloseHbBuildModal(); });
+    els.hbBuildModal?.addEventListener("keydown",event=>{
+      if(!OMJN.hasOperatorOwnership()||els.hbBuildModal.hidden)return;
+      if(event.key==="Escape"){
+        event.preventDefault();event.stopPropagation();requestCloseHbBuildModal();return;
+      }
+      if(event.key!=="Tab")return;
+      const controls=getFocusableWithin(els.hbBuildModal),first=controls[0],last=controls.at(-1);
+      if(!first)return;
+      if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+      else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+    });
     if(els.btnHbBuildEnableAll) els.btnHbBuildEnableAll.addEventListener("click", (e) => { e.preventDefault(); enableAllHbBuild(); });
     if(els.btnHbBuildClearAll) els.btnHbBuildClearAll.addEventListener("click", (e) => { e.preventDefault(); clearAllHbBuild(); });
     if(els.btnHbBuildSave) els.btnHbBuildSave.addEventListener("click", (e) => { e.preventDefault(); commitHbBuild(); });

@@ -29,21 +29,31 @@ test("A1-T shared phase follows configured durations, canonical timer, pause and
     if(await soundboard.locator("#sbEnableBtn").isVisible())await soundboard.locator("#sbEnableBtn").click();
     await expect(soundboard.locator("#sbEnable")).toBeHidden();
     const samples=[["operator",page,"#operatorTransport .timerReadoutBlock"],["viewer",viewer,"#vMainCard"],["soundboard",soundboard,"#sbTimer"]];
-    async function measure(label){
+    async function measure(label,paused=true){
       const records=[];
       for(const [role,p,selector] of samples){
         const node=p.locator(selector);
         await expect(node).toHaveAttribute("data-omjn-warning","warn");
+        await p.bringToFront();
         const record=await node.evaluate(el=>{
           const before=Date.now(),state=OMJN.loadState(),logical=OMJN.getWarningPhase(state,before);
+          const elapsed=(state.timer.elapsedMs||0)+(state.timer.running?Math.max(0,before-state.timer.startedAt):0);
+          const entry=Math.max(0,state.timer.baseDurationMs-(state.viewerPrefs.warnAtSec??120)*1000);
+          const expectedCycle=(state.settings.viewerCues.warnDurSec||3.2)*1000;
+          const expectedPhase=(Math.max(0,elapsed-entry)%expectedCycle);
           const style=getComputedStyle(el);
           const animation=el.getAnimations().find(a=>["omjnWorkspaceOutline","omjnOutlinePulse"].includes(a.animationName));
           const timing=animation?.effect?.getComputedTiming();
-          return {before,after:Date.now(),logical,css:{duration:style.animationDuration,delay:style.animationDelay,playState:style.animationPlayState,outlineColor:style.outlineColor,outlineWidth:style.outlineWidth},actualProgress:timing?.progress??null,currentTime:animation?.currentTime??null,animation:animation?.animationName??null,visible:!document.hidden,reducedMotion:matchMedia("(prefers-reduced-motion: reduce)").matches};
+          const actualProgress=timing?.progress??null;
+          const error=actualProgress===null?null:Math.abs(actualProgress*expectedCycle-expectedPhase);
+          return {before,after:Date.now(),logical,expectedCycle,expectedPhase,phaseErrorMs:error===null?null:Math.min(error,expectedCycle-error),css:{duration:style.animationDuration,delay:style.animationDelay,playState:style.animationPlayState,outlineColor:style.outlineColor,outlineWidth:style.outlineWidth},actualProgress,currentTime:animation?.currentTime??null,animation:animation?.animationName??null,visible:!document.hidden,reducedMotion:matchMedia("(prefers-reduced-motion: reduce)").matches};
         });
         records.push({role,...record});
         expect(record.logical.kind).toBe("warn");
-        expect(record.logical.phaseMs).toBe(values.warn.phaseMs);
+        expect(record.logical.phaseMs).toBe(record.expectedPhase);
+        expect(record.logical.cycleMs).toBe(record.expectedCycle);
+        expect(record.logical.running).toBe(!paused);
+        if(paused)expect(record.logical.phaseMs).toBe(values.warn.phaseMs);
         expect(record.css.playState).toContain("paused");
         if(!record.reducedMotion){expect(record.animation).not.toBeNull();expect(record.actualProgress).not.toBeNull();}
       }
@@ -54,6 +64,10 @@ test("A1-T shared phase follows configured durations, canonical timer, pause and
     await measure("paused-warning-phase");
     await viewer.reload();await expect(viewer.locator("#vMainCard")).toHaveAttribute("data-omjn-warning","warn");
     await measure("reloaded-warning-phase");
+    await page.bringToFront();
+    await page.locator("#btnPauseResume").click();
+    await expect(page.locator("#statusBanner")).toContainText("Phase: LIVE");
+    await measure("running-warning-phase",false);
     await soundboard.emulateMedia({reducedMotion:"reduce"});
     await expect.poll(()=>soundboard.locator("#sbTimer").evaluate(el=>getComputedStyle(el).animationName)).toBe("none");
     await expect(soundboard.locator("#sbTimer")).toHaveAttribute("data-omjn-warning","warn");

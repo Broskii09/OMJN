@@ -156,8 +156,19 @@ test("A0-R02 nested House Band Cancel retains the unsaved outer editor draft",as
   const trigger=editor.locator("[data-hb-set-edit]");
   await trigger.click();
   await expect(page.locator("#hbBuildModal")).toBeVisible();
+  await expect(page.locator("#btnHbBuildSave")).toHaveText("Save");
+  await expect(page.locator("#btnHbBuildSave")).toBeFocused();
+  await page.locator("#btnHbBuildSave").press("Tab");
+  await expect(page.locator("#btnHbBuildClose")).toBeFocused();
+  await page.locator("#btnHbBuildClose").press("Shift+Tab");
+  await expect(page.locator("#btnHbBuildSave")).toBeFocused();
   await page.locator("#btnHbBuildClearAll").click();
   await expect(editor).toBeVisible();
+  page.once("dialog",dialog=>dialog.dismiss());
+  await page.locator("#btnHbBuildCancel").click();
+  await expect(page.locator("#hbBuildModal")).toBeVisible();
+  expect(await raw(page)).toEqual(before);
+  page.once("dialog",dialog=>dialog.accept());
   await page.locator("#btnHbBuildCancel").click();
   await expect(page.locator("#hbBuildModal")).toBeHidden();
   await expect(editor).toBeVisible();
@@ -167,4 +178,38 @@ test("A0-R02 nested House Band Cancel retains the unsaved outer editor draft",as
   await row.locator(".qActionCancel").click();
   expect(await raw(page)).toEqual(before);
   expect(errors).toEqual([]);
+});
+
+test("A1-S Settings crowd preset switch and sponsor enable enforce the on-air guard",async({page})=>{
+  const errors=await setup(page);await startNextPerformer(page);
+  await page.locator("#btnSettings").click();
+  await page.getByRole("tab",{name:"Crowd",exact:true}).click();
+  const enabled=page.locator("#setCrowdEnabled"),select=page.locator("#setCrowdPreset");
+  const original=await raw(page);
+  if(!(await enabled.isChecked())){
+    page.once("dialog",d=>d.dismiss());await enabled.click();
+    await expect(enabled).not.toBeChecked();expect(await raw(page)).toEqual(original);
+    page.once("dialog",d=>d.accept());await enabled.check();
+    await expect(enabled).toBeChecked();
+  }
+  const prior=await select.inputValue();
+  // Custom and House Rules have no automatic hide timer; use the other one.
+  const next=prior==="custom"?"house_rules":"custom";
+  expect(next).not.toBeNull();
+  const live=await raw(page);
+  page.once("dialog",d=>d.dismiss());await select.selectOption(next);
+  await expect(select).toHaveValue(prior);expect(await raw(page)).toEqual(live);
+  page.once("dialog",d=>d.accept());await select.selectOption(next);
+  await expect.poll(()=>page.evaluate(()=>OMJN.loadState().viewerPrefs.crowdPrompts.activePresetId)).toBe(next);
+  await page.locator("#btnCrowdHide").click();
+  await expect(enabled).not.toBeChecked();
+  await page.getByRole("tab",{name:"Viewer",exact:true}).click();
+  const sponsor=page.locator("#setSponsorEnabled");
+  if(await sponsor.isChecked())await sponsor.uncheck();
+  const beforeSponsor=await raw(page);
+  page.once("dialog",d=>d.dismiss());await sponsor.click();
+  await expect(sponsor).not.toBeChecked();expect(await raw(page)).toEqual(beforeSponsor);
+  page.once("dialog",d=>d.accept());await sponsor.check();
+  await expect(sponsor).toBeChecked();
+  await page.locator("#btnCloseSettings").click();expect(errors).toEqual([]);
 });
