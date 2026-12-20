@@ -11,16 +11,18 @@
 <link rel="shortcut icon" href="./favicon.ico">
 </head>
 <body class="operatorPage">
-    <div class="container">
-        <!-- LEFT: Queue -->
-        <div class="card" id="leftCard">
-            <div class="cardHeader operatorQueueHeader">
-                <div class="operatorHeaderPrimary">
+    <div class="container operatorWorkspace">
+        <header id="operatorWorkspaceHeader" class="card operatorWorkspaceHeader">
+            <div class="operatorHeaderPrimary">
                     <h2 class="operatorHeaderTitle">
-                        <span>Operator — Queue</span>
+                        <span>OMJN — Operator</span>
                         <span class="operatorVersionBadge" id="operatorVersionBadge" hidden></span>
                     </h2>
 
+                    <div class="field showTitleField">
+                        <label for="showTitle">Show Title</label>
+                        <input id="showTitle" type="text" placeholder="Open Mic &amp; Jam Night" autocomplete="off" />
+                    </div>
                     <div class="operatorUtilityToolbar">
                         <a class="btn small" href="./viewer.html" target="_blank" rel="noopener">Open Viewer</a>
                         <a class="btn small" href="./soundboard.html" target="_blank" rel="noopener">Soundboard</a>
@@ -31,6 +33,63 @@
                         <button class="btn small" id="btnSettings">Settings</button>
                     </div>
                 </div>
+        </header>
+        <section class="card operatorTransport" id="operatorTransport" aria-label="Persistent show transport">
+            <div class="queueUndoNotice" id="queueUndoNotice" hidden aria-live="polite">
+                    <div class="queueUndoNoticeText" id="queueUndoNoticeText">Deleted. Undo last action?</div>
+                    <button class="btn tiny" id="btnQueueUndoNotice" type="button">Undo</button>
+                </div>
+            <div class="statusBanner statusBannerInline" id="statusBanner"></div>
+            <div class="liveControlPanel">
+                <div class="operatorTransportMain">
+                    <div class="operatorTransportIdentity">
+                        <div class="small">Current show item</div>
+                        <div id="operatorTransportCurrent">—</div>
+                    </div>
+                    <div class="timerReadoutBlock">
+                        <div class="timerReadoutHead">
+                            <div class="timerReadoutCopy">
+                                <div class="timerSub" id="timerSubLabel">Elapsed / Remaining</div>
+                                <div class="timerBig mono" id="timerLine">0:00 / 0:00</div>
+                            </div>
+                            
+                        </div>
+                        <div class="small" id="timerHint">Hard stop at 0:00. Overtime shown on viewer.</div>
+                    </div>
+                    <div class="row liveActionRow">
+                        <button class="btn primary" id="btnStart">Start</button>
+                        <div class="pauseResumeWrap">
+                            <button class="btn btnAccent pauseResumeBtn" id="btnPauseResume" type="button" aria-pressed="false" title="No timed live slot is active">
+                                <span class="pauseResumeText" id="btnPauseResumeLabel">Pause</span>
+                            </button>
+                        </div>
+                        <button class="btn danger" id="btnEnd">End → Splash</button>
+                        <button class="btn" id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
+                        <button class="btn" id="btnRedo" title="Redo (Ctrl+Shift+Z)">Redo</button>
+                        </div>
+                </div>
+                <div class="row timerControlsRow">
+                        <button class="btn tiny timerAdjustBtn isNegative" id="btnMinus30">-:30</button>
+                        <button class="btn tiny timerAdjustBtn isPositive" id="btnPlus30">+:30</button>
+                        <button class="btn tiny timerAdjustBtn isNegative" id="btnMinus1">-1m</button>
+                        <button class="btn tiny timerAdjustBtn isNegative" id="btnMinus5">-5m</button>
+                        <button class="btn tiny timerAdjustBtn isPositive" id="btnPlus1">+1m</button>
+                        <button class="btn tiny timerAdjustBtn isPositive" id="btnPlus5">+5m</button>
+                        <button class="btn tiny timerAdjustBtn isUtility" id="btnResetTime">Reset Time</button>
+                    
+                    <div class="pauseResumeWrap viewerTimerWrap" id="viewerTimerWrap">
+                                <button class="btn btnAccent pauseResumeBtn viewerTimerToggleBtn" id="btnViewerTimerToggle" type="button" aria-pressed="true" title="Hide the Viewer timer and progress bar">Hide Viewer Timer</button>
+                            </div>
+                    <button id="btnWorkspaceDetails" type="button" class="btn tiny" hidden>Live Control details</button>
+                    <button id="btnWorkspaceCollapse" type="button" class="btn tiny" aria-controls="operatorLivePanel" aria-expanded="true">Collapse Live Control</button>
+                </div>
+            </div>
+        </section>
+        <div id="operatorWorkspaceBody" class="operatorWorkspaceBody">
+        <!-- LEFT: Queue -->
+        <div class="card" id="leftCard">
+            <div class="cardHeader operatorQueueHeader">
+                <h2>Show Queue</h2>
 
                 <div class="paperSlotToolbar">
                     <div>
@@ -45,18 +104,9 @@
             </div>
 
             <div class="cardBody">
-                <div class="row showTitleStatusRow">
-                    <div class="field showTitleField">
-                        <label>Show Title</label>
-                        <input id="showTitle" type="text" placeholder="Open Mic &amp; Jam Night" autocomplete="off" />
-                    </div>
-                    <div class="statusBanner statusBannerInline" id="statusBanner"></div>
-                </div>
+                
 
-                <div class="queueUndoNotice" id="queueUndoNotice" hidden aria-live="polite">
-                    <div class="queueUndoNoticeText" id="queueUndoNoticeText">Deleted. Undo last action?</div>
-                    <button class="btn tiny" id="btnQueueUndoNotice" type="button">Undo</button>
-                </div>
+                
 
                 <div class="tabs operatorTabs">
                     <button class="tabBtn active" id="tabBtnPerformers" type="button">Performers</button>
@@ -249,7 +299,8 @@
         </div>
 
         <!-- RIGHT: Now / Next / Edit -->
-        <div class="rightGrid">
+        <div id="workspaceSplitter" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Queue width" aria-controls="leftCard" aria-valuemin="45" aria-valuemax="75" aria-valuenow="65"></div>
+        <div class="rightGrid" id="operatorLivePanel">
 
             <div class="card">
                 <div class="cardHeader">
@@ -293,41 +344,9 @@
 
                     <hr class="sep" />
 
-                    <div class="liveControlPanel">
-                    <div class="row liveActionRow">
-                        <button class="btn primary" id="btnStart">Start</button>
-                        <div class="pauseResumeWrap">
-                            <button class="btn btnAccent pauseResumeBtn" id="btnPauseResume" type="button" aria-pressed="false" title="No timed live slot is active">
-                                <span class="pauseResumeText" id="btnPauseResumeLabel">Pause</span>
-                            </button>
-                        </div>
-                        <button class="btn danger" id="btnEnd">End → Splash</button>
-                        <button class="btn" id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
-                        <button class="btn" id="btnRedo" title="Redo (Ctrl+Shift+Z)">Redo</button>
-                        </div>
-                    <div class="row timerControlsRow">
-                        <button class="btn tiny timerAdjustBtn isNegative" id="btnMinus30">-:30</button>
-                        <button class="btn tiny timerAdjustBtn isPositive" id="btnPlus30">+:30</button>
-                        <button class="btn tiny timerAdjustBtn isNegative" id="btnMinus1">-1m</button>
-                        <button class="btn tiny timerAdjustBtn isNegative" id="btnMinus5">-5m</button>
-                        <button class="btn tiny timerAdjustBtn isPositive" id="btnPlus1">+1m</button>
-                        <button class="btn tiny timerAdjustBtn isPositive" id="btnPlus5">+5m</button>
-                        <button class="btn tiny timerAdjustBtn isUtility" id="btnResetTime">Reset Time</button>
-                    </div>
-                    </div>
+                    
 
-                    <div class="timerReadoutBlock">
-                        <div class="timerReadoutHead">
-                            <div class="timerReadoutCopy">
-                                <div class="timerSub" id="timerSubLabel">Elapsed / Remaining</div>
-                                <div class="timerBig mono" id="timerLine">0:00 / 0:00</div>
-                            </div>
-                            <div class="pauseResumeWrap viewerTimerWrap" id="viewerTimerWrap">
-                                <button class="btn btnAccent pauseResumeBtn viewerTimerToggleBtn" id="btnViewerTimerToggle" type="button" aria-pressed="true" title="Hide the Viewer timer and progress bar">Hide Viewer Timer</button>
-                            </div>
-                        </div>
-                        <div class="small" id="timerHint">Hard stop at 0:00. Overtime shown on viewer.</div>
-                    </div>
+                    
                 </div>
             </div>
         <div class="card" id="crowdPromptCard">
@@ -394,6 +413,7 @@
 
             
         </div>
+        </div>
     </div>
 
 
@@ -403,7 +423,7 @@
             <div class="modalHeader">
                 <div class="modalTitle">
                     <h2 id="settingsTitle">Settings</h2>
-                    <div class="small">Viewer · Timer · Visualizer · Crowd · Advanced</div>
+                    <div class="small">Viewer · Timer · Visualizer · Crowd · Advanced · Workspace</div>
                 </div>
                 <div class="modalActions">
                     <button class="btn small" id="btnCloseSettings" type="button">Close <kbd aria-hidden="true">ESC</kbd></button>
@@ -419,6 +439,7 @@
                             <button class="settingsTabBtn" type="button" data-tab="visualizer" aria-selected="false">Visualizer</button>
                             <button class="settingsTabBtn" type="button" data-tab="crowd" aria-selected="false">Crowd</button>
                             <button class="settingsTabBtn" type="button" data-tab="advanced" aria-selected="false">Advanced</button>
+                            <button class="settingsTabBtn" type="button" data-tab="workspace" aria-selected="false">Workspace</button>
                         </div>
 
                         <div class="settingsPanels">
@@ -967,6 +988,28 @@
                         <div class="spacer"></div>
                         <div class="small">Move your theme and slot defaults to a new computer.</div>
                     </div>
+                            </section>
+                            <section class="settingsPanel" data-panel="workspace" hidden>
+                                <h3 class="subhead">Workspace layout</h3>
+                                <div class="small">Adjust this Operator window without changing the show. Layout persistence and named presets are not enabled in this layout increment.</div>
+                                <div class="workspaceLayoutFields" style="margin-top:12px;">
+                                    <div class="field">
+                                        <label for="workspaceDensity">Queue density</label>
+                                        <select id="workspaceDensity">
+                                            <option value="compact">Compact</option>
+                                            <option value="normal" selected>Moderately compact</option>
+                                            <option value="spacious">Spacious</option>
+                                        </select>
+                                    </div>
+                                    <div class="field">
+                                        <label for="workspaceSplit">Preferred queue width</label>
+                                        <input id="workspaceSplit" type="range" min="45" max="75" step="1" value="65" aria-describedby="workspaceSplitValue" />
+                                        <div id="workspaceSplitValue" class="small"></div>
+                                    </div>
+                                    <label class="row"><input id="workspaceCollapse" type="checkbox" /> Collapse Live Control</label>
+                                    <div><button type="button" id="btnWorkspaceLayoutReset" class="btn small">Reset layout</button></div>
+                                    <div class="small">Drag the separator or use Left/Right, Home and End while focused. The layout stacks when both panes cannot fit. The transport and timer controls remain available when Live Control is collapsed.</div>
+                                </div>
                             </section>
                         </div>
                     </div>

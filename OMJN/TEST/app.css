@@ -6102,3 +6102,141 @@ body[data-workspace-theme] :is(.settingsValueControl,.sbSearch,.sbSplitHandle):f
   white-space:normal;
   overflow-wrap:anywhere;
 }
+
+/* A1-L: one protected Operator shell. Sizes are provisional until native
+   candidate measurements; Viewer and Soundboard layouts are not affected. */
+body.operatorPage{height:auto;overflow:visible;--row-min:46px;--row-pad:5px;--row-control:32px;}
+body.operatorPage[data-workspace-density="compact"]{--row-min:38px;--row-pad:3px;--row-control:28px;}
+body.operatorPage[data-workspace-density="spacious"]{--row-min:58px;--row-pad:9px;--row-control:40px;}
+.operatorPage .container.operatorWorkspace{
+  display:flex;flex-direction:column;width:100%;height:auto;min-height:100dvh;max-width:100%;
+  overflow:visible;gap:8px;padding:8px;
+}
+body.operatorPage[data-workspace-scroll="panels"]{height:100dvh;overflow:hidden;}
+body.operatorPage[data-workspace-scroll="panels"] .container.operatorWorkspace{height:100dvh;min-height:0;overflow:hidden;}
+body.operatorPage.modalOpen{overflow:hidden;}
+html:has(> body.operatorPage[data-workspace-scroll="document"]){scroll-padding-top:var(--operator-scroll-padding,0px);}
+.operatorPage .operatorWorkspaceHeader,.operatorPage .operatorTransport{flex:0 0 auto;min-width:0;overflow:visible;padding:8px 10px;}
+.operatorPage .operatorWorkspaceHeader .operatorHeaderPrimary{align-items:center;gap:8px;flex-wrap:wrap;}
+.operatorPage .operatorWorkspaceHeader .operatorHeaderTitle{font-family:var(--ws-display,var(--font));font-size:16px;margin:0;}
+.operatorPage .operatorWorkspaceHeader .showTitleField{flex:1 1 190px;max-width:380px;gap:2px;}
+.operatorPage .operatorWorkspaceHeader .showTitleField input{padding:6px 8px;}
+.operatorPage .operatorWorkspaceHeader .operatorUtilityToolbar{flex:1 1 auto;display:flex;gap:5px;justify-content:flex-end;flex-wrap:wrap;}
+.operatorPage .operatorWorkspaceHeader .operatorUtilityToolbar .btn{width:auto;min-height:32px;padding:5px 9px;white-space:normal;}
+.operatorPage .operatorTransport{display:grid;gap:6px;position:relative;z-index:65;}
+body.operatorPage[data-workspace-sticky="true"] .operatorTransport{position:sticky;top:0;}
+.operatorPage .operatorTransport .statusBannerInline{min-width:0;width:100%;min-height:0;justify-content:flex-start;padding:3px 5px;gap:4px;margin:0;border-radius:7px;}
+.operatorPage .operatorTransport .statusBanner .sbItem{flex:0 1 auto;min-width:0;max-width:100%;padding:3px 6px;justify-content:flex-start;overflow-wrap:anywhere;font-size:11px;}
+.operatorPage .operatorTransport .queueUndoNotice{position:static;margin:0;padding:4px 8px;}
+.operatorPage .operatorTransport .liveControlPanel{display:grid;gap:6px;margin:0;padding:0;background:none;border:0;box-shadow:none;}
+.operatorPage .operatorTransportMain{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0;}
+.operatorPage .operatorTransportIdentity{flex:1 1 130px;min-width:0;overflow-wrap:anywhere;}
+.operatorPage #operatorTransportCurrent{font-family:var(--ws-display,var(--font));font-size:clamp(15px,1.5vw,23px);font-weight:900;line-height:1.15;}
+.operatorPage .operatorTransport .timerReadoutBlock{flex:0 1 auto;min-width:0;margin:0;padding:4px 9px;background:var(--panel2);border-color:var(--ws-border);}
+.operatorPage .operatorTransport .timerReadoutHead{display:flex;flex-direction:row;align-items:center;}
+.operatorPage .operatorTransport .timerSub,.operatorPage .operatorTransport #timerHint{display:block;font-size:10px;color:var(--muted);}
+.operatorPage .operatorTransport .timerBig{font-size:clamp(21px,2.3vw,35px);line-height:1.15;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}
+.operatorPage .operatorTransport .liveActionRow,.operatorPage .operatorTransport .timerControlsRow{display:flex;flex-wrap:wrap;align-items:stretch;gap:5px;padding:0;margin:0;background:none;border:0;}
+.operatorPage .operatorTransport .liveActionRow{flex:1 1 400px;justify-content:flex-end;}
+.operatorPage .operatorTransport .liveActionRow .btn,.operatorPage .operatorTransport .liveActionRow .pauseResumeWrap{width:auto;flex:1 1 auto;min-width:0;}
+.operatorPage .operatorTransport .liveActionRow .pauseResumeBtn{inline-size:100%;min-inline-size:0;}
+.operatorPage .operatorTransport .liveActionRow .btn,.operatorPage .operatorTransport .timerControlsRow .btn{min-height:34px;padding:5px 10px;font-size:12px;white-space:normal;line-height:1.2;}
+.operatorPage .operatorTransport .timerControlsRow .btn{width:auto;flex:0 1 auto;min-width:48px;}
+.operatorPage .operatorTransport .viewerTimerWrap{display:block;flex:0 1 auto;margin:0;min-width:0;}
+.operatorPage .operatorTransport .viewerTimerToggleBtn{inline-size:auto;min-inline-size:0;}
+.operatorPage #btnWorkspaceCollapse{margin-left:auto;}
+.operatorPage .operatorWorkspaceBody{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0;min-height:0;align-items:start;flex:1 1 auto;}
+body.operatorPage[data-workspace-mode="split"] .operatorWorkspaceBody{grid-template-columns:minmax(0,var(--workspace-queue-width,65%)) 12px minmax(0,1fr);}
+body.operatorPage[data-workspace-scroll="panels"] .operatorWorkspaceBody{align-items:stretch;overflow:hidden;grid-template-rows:minmax(0,1fr);}
+.operatorPage .operatorWorkspaceBody #leftCard{height:auto;min-width:0;min-height:0;container:omjn-queue / inline-size;}
+.operatorPage .operatorWorkspaceBody #leftCard > .cardHeader{flex:0 0 auto;padding:8px;gap:6px;}
+.operatorPage .operatorWorkspaceBody #leftCard > .cardBody{display:block;flex:1 1 auto;min-height:0;padding:8px;overflow:visible;}
+body.operatorPage[data-workspace-scroll="panels"] .operatorWorkspaceBody #leftCard > .cardBody{overflow:auto;}
+.operatorPage .operatorWorkspaceBody #tabPerformers:not([hidden]),.operatorPage .operatorWorkspaceBody #tabHouseBand:not([hidden]){display:block;min-height:0;}
+.operatorPage .operatorWorkspaceBody #tabPerformers #queue.queue{overflow:visible;max-height:none;min-height:0;padding:0;gap:4px;}
+.operatorPage .operatorWorkspaceBody #tabHouseBand #hbCats{overflow:visible;max-height:none;}
+.operatorPage .operatorWorkspaceBody .operatorTabs{flex-wrap:wrap;margin-bottom:6px;}
+.operatorPage .operatorWorkspaceBody .paperSlotToolbar{padding:5px 8px;gap:6px;}
+.operatorPage .operatorWorkspaceBody .paperSlotToolbarActions{flex-wrap:wrap;}
+.operatorPage .operatorWorkspaceBody .rightGrid{position:static;height:auto;min-height:0;min-width:0;overflow:visible;gap:8px;z-index:auto;container:omjn-live / inline-size;}
+body.operatorPage[data-workspace-scroll="panels"] .operatorWorkspaceBody .rightGrid{overflow:auto;}
+.operatorPage .operatorWorkspaceBody .rightGrid > .card{display:block;min-width:0;flex:0 0 auto;margin:0;border-radius:8px;}
+.operatorPage .operatorWorkspaceBody .rightGrid > .card .cardHeader{display:flex;flex-wrap:wrap;padding:8px;}
+.operatorPage .operatorWorkspaceBody .rightGrid > .card .cardBody{padding:8px;}
+.operatorPage .operatorWorkspaceBody .rightGrid .kpi{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"current current" "next next" "left transition" "primary now";gap:6px;}
+.operatorPage .operatorWorkspaceBody .rightGrid .kpiStat{min-width:0;min-height:58px;padding:8px;gap:3px;}
+.operatorPage .operatorWorkspaceBody .rightGrid .kpi .value{font-size:clamp(15px,1.25vw,20px);overflow-wrap:anywhere;}
+.operatorPage .operatorWorkspaceBody .rightGrid .kpiHint{display:block;}
+.operatorPage .operatorWorkspaceBody .rightGrid .kpiSummaryStrip{display:flex;}
+.operatorPage #workspaceSplitter{align-self:stretch;min-height:96px;min-width:12px;cursor:col-resize;touch-action:none;position:relative;border-radius:6px;}
+.operatorPage #workspaceSplitter::before{content:"";position:absolute;left:4px;right:4px;top:0;bottom:0;background:var(--ws-border,#456080);border-radius:5px;}
+.operatorPage #workspaceSplitter:hover::before,.operatorPage #workspaceSplitter:focus-visible::before{background:var(--gold);}
+.operatorPage #queue .queueItem:not(.isEditing){
+  grid-template-columns:30px minmax(0,1fr) 58px 38px;grid-template-areas:"handle main delete move";
+  min-height:var(--row-min);padding:var(--row-pad);gap:5px;flex:0 0 auto;
+}
+.operatorPage #queue .queueItem:not(.isEditing) .dragHandle{width:30px;min-width:30px;border-radius:6px;}
+.operatorPage #queue .queueItem:not(.isEditing) .qMoveColumn{min-width:0;gap:3px;}
+.operatorPage #queue .queueItem:not(.isEditing) .qMoveColumn .btn{min-height:18px !important;}
+.operatorPage #queue .queueItem:not(.isEditing) .qDeleteColumn .btn{padding:0 4px !important;}
+.operatorPage #queue .queueItem:not(.isEditing) .qMain{gap:4px;}
+.operatorPage #queue .queueItem:not(.isEditing) .qBar{padding:3px 5px;gap:3px;grid-template-columns:minmax(0,1fr);border-radius:6px;}
+.operatorPage #queue .queueItem:not(.isEditing) :is(.qBarLeft,.qBarRight,.qPills,.qMeta){gap:4px;min-width:0;}
+.operatorPage #queue .queueItem:not(.isEditing) .qBarRight{justify-content:flex-start;}
+.operatorPage #queue .queueItem:not(.isEditing) :is(.qRole,.qPill,.qMeta,.qMetaChip){font-size:11px;white-space:normal;overflow-wrap:anywhere;}
+.operatorPage #queue .queueItem:not(.isEditing) .qPill{padding:1px 5px;}
+.operatorPage #queue .queueItem:not(.isEditing) .qForecastInline{max-width:100%;padding:2px 4px;text-align:left;overflow-wrap:anywhere;}
+.operatorPage #queue .queueItem:not(.isEditing) .qNameRow{gap:5px;}
+.operatorPage #queue .queueItem:not(.isEditing) .qName{font-size:14px;white-space:normal;overflow-wrap:anywhere;}
+.operatorPage #queue .queueItem:not(.isEditing) .qIcon{width:22px;height:22px;}
+.operatorPage #queue .queueItem:not(.isEditing) .qIcon i{font-size:13px;}
+.operatorPage #queue .queueItem:not(.isEditing) .qNotesSub{white-space:normal;overflow-wrap:anywhere;}
+.operatorPage #queue .queueItem:not(.isEditing) .paperEmptyTitle{padding:2px 0;text-align:left;}
+.operatorPage #queue .queueItem:not(.isEditing) .qActionGrid{display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-start;}
+.operatorPage #queue .queueItem:not(.isEditing) .qActions .btn{min-width:0;max-width:100%;min-height:var(--row-control);padding:4px 7px;font-size:11px;white-space:normal;overflow-wrap:anywhere;}
+.operatorPage #queue .queueItem:not(.isEditing) .qActionAddPerformer{min-width:min(100%,116px);}
+.operatorPage #queue .queueItem:not(.isEditing) .qSpecialMenuWrap{min-width:0;max-width:100%;}
+.operatorPage #queue .queueItem.isWorkspaceSelected{outline:2px solid var(--gold);outline-offset:-2px;}
+@container omjn-queue (min-width:780px){
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing) .qMain{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr) minmax(0,1.35fr);align-items:center;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing) .qNameRow{grid-column:1;grid-row:1;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing) .qMeta{grid-column:1;grid-row:2;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing) .qBar{grid-column:2;grid-row:1 / span 2;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing) .qActions{grid-column:3;grid-row:1 / span 2;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing) .qNotesSub{grid-column:1 / -1;grid-row:3;}
+  .operatorPage #queue .paperSlotEmpty:not(.isEditing) .qMain{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:center;}
+}
+@container omjn-queue (max-width:779px){
+  .operatorPage #queue .qExpGrid,.operatorPage #queue .qExpGrid .col:first-child{grid-template-columns:minmax(0,1fr);}
+}
+/* Reserve the action region at all times. Fine-pointer desktop rows reveal
+   without reflow; keyboard focus and a selected/open row remain visible.
+   Narrow and touch layouts keep their actual action buttons visible. */
+@media (hover:hover) and (pointer:fine){
+  @container omjn-queue (min-width:780px){
+    .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone):not(.isSelected):not(.isWorkspaceSelected):not(:hover):not(:focus-within):not(:has(.qSpecialMenu)) .qActions{position:relative;}
+    .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone):not(.isSelected):not(.isWorkspaceSelected):not(:hover):not(:focus-within):not(:has(.qSpecialMenu)) .qActionGrid{opacity:0;}
+    .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone):not(.isSelected):not(.isWorkspaceSelected):not(:hover):not(:focus-within):not(:has(.qSpecialMenu)) .qActions::after{content:"Actions";position:absolute;inset:0;display:grid;place-items:center;font-size:11px;color:var(--muted);pointer-events:none;}
+  }
+}
+@media (pointer:coarse){
+  .operatorPage #queue .queueItem:not(.isEditing){--row-control:44px;}
+  .operatorPage #queue .queueItem:not(.isEditing) .qMoveColumn .btn{min-height:40px !important;}
+  .operatorPage .operatorTransport .btn,.operatorPage .operatorWorkspaceHeader .btn{min-height:40px;}
+}
+.operatorPage #settingsModal .settingsNav{flex-wrap:wrap;overflow:visible;}
+.operatorPage #settingsModal [data-panel="workspace"] .workspaceLayoutFields{display:grid;gap:12px;}
+.operatorPage #settingsModal [data-panel="workspace"] .workspaceLayoutFields .field{width:100%;max-width:420px;}
+.operatorPage #settingsModal [data-panel="workspace"] .workspaceLayoutFields label{overflow-wrap:anywhere;}
+@media(max-width:640px){
+  .operatorPage .operatorWorkspaceHeader .operatorUtilityToolbar{justify-content:flex-start;}
+  .operatorPage .operatorTransport .liveActionRow{justify-content:flex-start;flex:1 1 100%;}
+  .operatorPage .operatorTransport .liveActionRow .btn,.operatorPage .operatorTransport .liveActionRow .pauseResumeWrap{flex:1 1 80px;}
+  .operatorPage #btnWorkspaceCollapse{margin-left:0;}
+  .operatorPage .operatorWorkspaceBody .rightGrid .crowdPromptGrid{grid-template-columns:minmax(0,1fr);}
+}
+@container omjn-live (max-width:610px){
+  .operatorPage #crowdPromptCard .crowdPromptGrid{grid-template-columns:minmax(0,1fr);}
+  .operatorPage #crowdPromptCard .crowdPresetFacts{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;}
+  .operatorPage #crowdPromptCard .crowdStatusStrip,.operatorPage #crowdPromptCard .crowdStatusMeta{min-width:0;white-space:normal;overflow-wrap:anywhere;}
+}

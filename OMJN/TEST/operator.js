@@ -4167,10 +4167,12 @@ function escapeHtml(s){
       const panels  = Array.from(els.settingsModal.querySelectorAll('.settingsPanel[data-panel]'));
 
       function activateSettingsTab(tabId){
+        if(!navBtns.some(btn => btn.dataset.tab === tabId)) tabId = "viewer";
         navBtns.forEach(btn => {
           const isActive = btn.dataset.tab === tabId;
           btn.classList.toggle("isActive", isActive);
           btn.setAttribute("aria-selected", isActive ? "true" : "false");
+          btn.tabIndex = isActive ? 0 : -1;
         });
         panels.forEach(p => {
           p.hidden = (p.dataset.panel !== tabId);
@@ -4178,8 +4180,35 @@ function escapeHtml(s){
         try{ localStorage.setItem(SETTINGS_TAB_KEY, tabId); }catch(_){}
       }
 
-      navBtns.forEach(btn => {
+      navBtns.forEach((btn,index) => {
+        const panel = panels.find(p => p.dataset.panel === btn.dataset.tab);
+        btn.id = "settingsTab-" + btn.dataset.tab;
+        btn.setAttribute("role","tab");
+        if(panel){
+          panel.id = "settingsPanel-" + btn.dataset.tab;
+          panel.setAttribute("role","tabpanel");
+          panel.setAttribute("aria-labelledby",btn.id);
+          btn.setAttribute("aria-controls",panel.id);
+        }
         btn.addEventListener("click", () => activateSettingsTab(btn.dataset.tab));
+        btn.addEventListener("keydown", event => {
+          let next = index;
+          if(event.key === "ArrowRight" || event.key === "ArrowDown") next = (index+1)%navBtns.length;
+          else if(event.key === "ArrowLeft" || event.key === "ArrowUp") next = (index+navBtns.length-1)%navBtns.length;
+          else if(event.key === "Home") next = 0;
+          else if(event.key === "End") next = navBtns.length-1;
+          else return;
+          event.preventDefault(); event.stopPropagation();
+          activateSettingsTab(navBtns[next].dataset.tab); navBtns[next].focus();
+        });
+      });
+      els.settingsModal.addEventListener("keydown", event => {
+        if(event.key !== "Tab" || els.settingsModal.hidden || [els.timerUpModal,els.intermissionModal,els.adModal,els.hbBuildModal,els.crowdEditorModal].some(el => el && !el.hidden)) return;
+        const focusable = getFocusableWithin(els.settingsModal).filter(el => el.tabIndex >= 0);
+        if(!focusable.length) return;
+        const first = focusable[0], last = focusable[focusable.length-1];
+        if(event.shiftKey && document.activeElement === first){event.preventDefault();last.focus();}
+        else if(!event.shiftKey && document.activeElement === last){event.preventDefault();first.focus();}
       });
 
       // Initial tab (remember last)
@@ -5372,6 +5401,7 @@ function escapeHtml(s){
       els.queue.appendChild(details);
     }
 
+    refreshWorkspaceSelection();
     // Keep approximate showtimes current
     updateQueueEtaLabels();
   }
@@ -6211,6 +6241,7 @@ function renderKPIs(nowMs = Date.now()){
     const [next] = OMJN.computeNextTwo(state);
 
     els.kpiCurrent.textContent = current ? current.displayName : "—";
+    document.getElementById("operatorTransportCurrent").textContent = els.kpiCurrent.textContent;
     els.kpiNext.textContent = next ? next.displayName : "—";
 
     // Performers left = current (if LIVE/PAUSED) + queued
@@ -8493,7 +8524,134 @@ function start(){
     els.btnSettings?.focus?.();
   }
 
+  // A1-L: presentation-only workspace. No storage schema, show mutation,
+  // command routing or ownership acquisition is added here (A1-M/S follow).
+  let workspaceLayout = {split:65, collapsed:false, density:"normal"};
+  let workspaceSelectedId = null;
+  let workspaceFrame = 0;
+  const workspaceById = id => document.getElementById(id);
+
+  function workspaceBounds(){
+    const width = workspaceById("operatorWorkspaceBody").clientWidth - 24;
+    const low = Math.max(45, Math.ceil(500 / Math.max(1,width) * 100));
+    const high = Math.min(75, Math.floor(100 - 320 / Math.max(1,width) * 100));
+    return {width,low,high,canSplit:low <= high};
+  }
+
+  function renderWorkspaceLayout(){
+    const body = document.body;
+    const split = workspaceById("workspaceSplitter");
+    const detail = workspaceById("operatorLivePanel");
+    const collapse = workspaceById("btnWorkspaceCollapse");
+    const bounds = workspaceBounds();
+    const effective = bounds.canSplit ? Math.max(bounds.low,Math.min(bounds.high,workspaceLayout.split)) : workspaceLayout.split;
+    body.dataset.workspaceMode = workspaceLayout.collapsed ? "collapsed" : bounds.canSplit ? "split" : "stack";
+    body.dataset.workspaceDensity = workspaceLayout.density;
+    body.style.setProperty("--workspace-queue-width", Math.round(bounds.width * effective / 100) + "px");
+    if(workspaceLayout.collapsed && detail.contains(document.activeElement)) collapse.focus();
+    detail.hidden = workspaceLayout.collapsed;
+    workspaceById("btnWorkspaceDetails").hidden = workspaceLayout.collapsed || bounds.canSplit;
+    split.hidden = workspaceLayout.collapsed || !bounds.canSplit;
+    collapse.textContent = workspaceLayout.collapsed ? "Expand Live Control" : "Collapse Live Control";
+    collapse.setAttribute("aria-expanded", String(!workspaceLayout.collapsed));
+    if(bounds.canSplit){
+      split.setAttribute("aria-valuemin", String(bounds.low));
+      split.setAttribute("aria-valuemax", String(bounds.high));
+      split.setAttribute("aria-valuenow", String(effective));
+      split.setAttribute("aria-valuetext", effective + "% queue width");
+    }
+    workspaceById("workspaceSplit").value = String(workspaceLayout.split);
+    workspaceById("workspaceDensity").value = workspaceLayout.density;
+    workspaceById("workspaceCollapse").checked = workspaceLayout.collapsed;
+    workspaceById("workspaceSplitValue").textContent = workspaceLayout.split + "% preferred; " + (workspaceLayout.collapsed ? "Live Control collapsed" : bounds.canSplit ? effective + "% effective" : "stacked for available width");
+    const strip = workspaceById("operatorTransport");
+    const header = workspaceById("operatorWorkspaceHeader");
+    const panelMode = (bounds.canSplit || workspaceLayout.collapsed) && innerWidth >= 900 && innerHeight - header.offsetHeight - strip.offsetHeight >= 270;
+    body.dataset.workspaceScroll = panelMode ? "panels" : "document";
+    // Keep the transport sticky where there is usable room below it. At extreme
+    // zoom/shallow sizes allow document scrolling rather than trap the queue.
+    const sticky = !panelMode && innerHeight - strip.offsetHeight >= 120;
+    body.dataset.workspaceSticky = String(sticky);
+    document.documentElement.style.setProperty("--operator-scroll-padding", sticky ? strip.offsetHeight + 8 + "px" : "0px");
+  }
+
+  function scheduleWorkspaceLayout(){
+    if(workspaceFrame) return;
+    workspaceFrame = requestAnimationFrame(() => {workspaceFrame = 0; renderWorkspaceLayout();});
+  }
+
+  function refreshWorkspaceSelection(){
+    for(const row of els.queue.querySelectorAll(".queueItem")) row.classList.toggle("isWorkspaceSelected", row.dataset.id === workspaceSelectedId);
+  }
+
+  function bindWorkspaceLayout(){
+    const split = workspaceById("workspaceSplitter");
+    const update = change => {
+      if(!OMJN.hasOperatorOwnership()) return;
+      workspaceLayout = {...workspaceLayout,...change};
+      renderWorkspaceLayout();
+    };
+    const resizeTo = value => {
+      const b = workspaceBounds();
+      if(!b.canSplit || workspaceLayout.collapsed) return;
+      update({split:Math.max(b.low,Math.min(b.high,Math.round(value)))});
+    };
+    split.addEventListener("keydown", event => {
+      const b = workspaceBounds();
+      const current = Number(split.getAttribute("aria-valuenow"));
+      const values = {ArrowLeft:current-2,ArrowRight:current+2,Home:b.low,End:b.high};
+      // A focused separator must not dispatch the global Space/Start shortcut.
+      if(event.key === " " || event.key === "Enter" || Object.hasOwn(values,event.key)){
+        event.preventDefault(); event.stopPropagation();
+        if(Object.hasOwn(values,event.key)) resizeTo(values[event.key]);
+      }
+    });
+    let pointer = null;
+    split.addEventListener("pointerdown", event => {
+      if(event.button !== 0 || !OMJN.hasOperatorOwnership() || pointer !== null) return;
+      event.preventDefault(); split.focus(); pointer = event.pointerId;
+      split.setPointerCapture(pointer);
+    });
+    split.addEventListener("pointermove", event => {
+      if(event.pointerId !== pointer) return;
+      const rect = workspaceById("operatorWorkspaceBody").getBoundingClientRect();
+      resizeTo((event.clientX - rect.left - 12) / Math.max(1,workspaceBounds().width) * 100);
+    });
+    for(const type of ["pointerup","pointercancel","lostpointercapture"]) split.addEventListener(type, event => {
+      if(event.pointerId === pointer) pointer = null;
+    });
+    const collapse = workspaceById("btnWorkspaceCollapse");
+    collapse.addEventListener("click", () => update({collapsed:!workspaceLayout.collapsed}));
+    workspaceById("workspaceCollapse").addEventListener("change", event => update({collapsed:event.target.checked}));
+    workspaceById("workspaceSplit").addEventListener("input", event => update({split:Number(event.target.value)}));
+    workspaceById("workspaceDensity").addEventListener("change", event => update({density:event.target.value}));
+    const reset = workspaceById("btnWorkspaceLayoutReset");
+    reset.addEventListener("click", () => update({split:65,collapsed:false,density:"normal"}));
+    const details = workspaceById("btnWorkspaceDetails");
+    details.addEventListener("click", () => {
+      if(!OMJN.hasOperatorOwnership()) return;
+      const panel = workspaceById("operatorLivePanel");
+      panel.scrollIntoView({block:"start",inline:"nearest"});
+    });
+    for(const button of [collapse,reset,details]) button.addEventListener("keydown", event => {
+      if(event.key === " " || event.key === "Enter") event.stopPropagation();
+    });
+    els.queue.addEventListener("click", event => {
+      if(!OMJN.hasOperatorOwnership() || event.target.closest("button,input,select,textarea,label,a,summary,.dragHandle,.qExpander,[data-special-menu-root]")) return;
+      const row = event.target.closest(".queueItem");
+      if(row && !row.classList.contains("isEditing")){
+        workspaceSelectedId = row.dataset.id;
+        refreshWorkspaceSelection();
+      }
+    });
+    window.addEventListener("resize",scheduleWorkspaceLayout);
+    const observer = new ResizeObserver(scheduleWorkspaceLayout);
+    for(const id of ["operatorWorkspaceBody","operatorWorkspaceHeader","operatorTransport"]) observer.observe(workspaceById(id));
+    renderWorkspaceLayout();
+  }
+
 function bind(){
+    bindWorkspaceLayout();
     // initial select options
     fillTypeSelect(els.addType, { excludeSpecial:true });
 toggleCustomAddFields();
