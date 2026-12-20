@@ -90,3 +90,44 @@ for(const viewport of [{width:1440,height:900},{width:1536,height:500},{width:39
     expect(errors).toEqual([]);
   });
 }
+
+test("A1-L Saved chip expires without replacing a native Insert Special target", async ({page},testInfo) => {
+  const errors=[];
+  watchPageErrors(page,errors);
+  await page.setViewportSize({width:1280,height:720});
+  await page.addInitScript(() => {window.__OMJN_TEST_LAST_CALL_NOW_MS=Date.parse("2026-04-18T18:00:00-05:00");});
+  await page.route("https://**/*",route=>route.abort());
+  await page.goto("operator.html");
+  await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+  await addPerformerFromFirstOpenSlot(page,"Expiry anchor");
+  const row=await addPerformerFromFirstOpenSlot(page,"Expiry target");
+  const chip=row.locator(".qInlineSavedChip");
+  const trigger=row.getByRole("button",{name:"Insert Special",exact:true});
+  const node=await trigger.elementHandle();
+  expect(node).not.toBeNull();
+  // Real time, real native pointer. The original button must survive the
+  // 1400ms feedback expiry rather than being silently replaced by a locator.
+  await trigger.hover();
+  expect(await chip.count()).toBe(1);
+  const before=await projection(page);
+  const box=await trigger.boundingBox();
+  expect(box).not.toBeNull();
+  const point={x:box.x+box.width/2,y:box.y+box.height/2};
+  expect(await node.evaluate((el,p)=>el.contains(document.elementFromPoint(p.x,p.y)),point)).toBe(true);
+  await page.mouse.down();
+  let stable;
+  try{
+    await expect(chip).toHaveCount(0);
+    stable=await node.evaluate((el,p)=>({connected:el.isConnected,hit:el.contains(document.elementFromPoint(p.x,p.y))}),point);
+  }finally{
+    await page.mouse.up();
+  }
+  await testInfo.attach("saved-chip-expiry",{body:JSON.stringify({point,stable},null,2),contentType:"application/json"});
+  expect(stable).toEqual({connected:true,hit:true});
+  await expect(row.locator(".qSpecialMenu")).toBeVisible();
+  await expect(trigger).toHaveAttribute("aria-expanded","true");
+  await row.locator(".qSpecialMenu").getByRole("button",{name:"Before",exact:true}).click();
+  await verifyOpenMenu(page,row,"expiry-native",testInfo);
+  expect(await projection(page)).toEqual(before);
+  expect(errors).toEqual([]);
+});

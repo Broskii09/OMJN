@@ -1527,7 +1527,10 @@ setBgColor: document.getElementById("setBgColor"),
       inlineSavedNoticeTimer = null;
       if(inlineSavedSlotId === slotId){
         inlineSavedSlotId = null;
-        render();
+        // Expiry is presentation-only. Rebuilding the queue here can replace
+        // an action button between native pointer down and up (DYN-07/14).
+        // Keep all row, editor, menu and focus nodes intact.
+        els.queue?.querySelectorAll(".qInlineSavedChip").forEach(chip => chip.remove());
       }
     }, 1400);
   }
