@@ -11,6 +11,8 @@
 <link rel="shortcut icon" href="./favicon.ico">
 </head>
 <body class="operatorPage">
+    <!-- Shared refresh remains available to standby Operators; no show commands here. -->
+    <div id="operatorRefreshDock"></div>
     <div class="container operatorWorkspace">
         <header id="operatorWorkspaceHeader" class="card operatorWorkspaceHeader">
             <div class="operatorHeaderPrimary">
@@ -39,6 +41,20 @@
             <div class="queueUndoNoticeText" id="queueUndoNoticeText">Deleted. Undo last action?</div>
             <button class="btn tiny" id="btnQueueUndoNotice" type="button">Undo</button>
         </div>
+        <aside class="omjnLastCallPrompt" id="lastCallPrompt" hidden aria-live="assertive" aria-atomic="true">
+            <div class="omjnLastCallPromptBody">
+                <div class="omjnLastCallPromptEyebrow">Operator only</div>
+                <div class="omjnLastCallPromptTitle" id="lastCallPromptTitle">Last call reminder</div>
+                <div class="omjnLastCallPromptText" id="lastCallPromptText">Venue close set to 12:00 AM | Prompt patrons to tip bartenders and servers</div>
+                <div class="small omjnLastCallPromptMeta" id="lastCallPromptMeta">30 minutes before close</div>
+                <div class="omjnRefreshPromptActions omjnLastCallPromptActions">
+                    <button class="btn small good" id="btnLastCallMade" type="button">Last Call Made</button>
+                    <button class="btn small" id="btnLastCallSnooze" type="button">Snooze 10 min</button>
+                    <button class="btn small" id="btnLastCallExtend" type="button">Extend to 1 AM</button>
+                    <button class="btn small danger" id="btnLastCallDismiss" type="button">Dismiss Tonight</button>
+                </div>
+            </div>
+        </aside>
         <section class="card operatorTransport" id="operatorTransport" aria-label="Persistent show transport">
             <div class="statusBanner statusBannerInline" id="statusBanner"></div>
             <div class="liveControlPanel">
@@ -1324,20 +1340,6 @@
         </div>
     </div>
 
-    <aside class="omjnLastCallPrompt" id="lastCallPrompt" hidden aria-live="assertive" aria-atomic="true">
-        <div class="omjnLastCallPromptBody">
-            <div class="omjnLastCallPromptEyebrow">Operator only</div>
-            <div class="omjnLastCallPromptTitle" id="lastCallPromptTitle">Last call reminder</div>
-            <div class="omjnLastCallPromptText" id="lastCallPromptText">Venue close set to 12:00 AM | Prompt patrons to tip bartenders and servers</div>
-            <div class="small omjnLastCallPromptMeta" id="lastCallPromptMeta">30 minutes before close</div>
-            <div class="omjnRefreshPromptActions omjnLastCallPromptActions">
-                <button class="btn small good" id="btnLastCallMade" type="button">Last Call Made</button>
-                <button class="btn small" id="btnLastCallSnooze" type="button">Snooze 10 min</button>
-                <button class="btn small" id="btnLastCallExtend" type="button">Extend to 1 AM</button>
-                <button class="btn small danger" id="btnLastCallDismiss" type="button">Dismiss Tonight</button>
-            </div>
-        </div>
-    </aside>
 
   <script src="./shared.js"></script>
   <script src="./operator.js"></script>

@@ -332,7 +332,9 @@ const ASSET_DB = { name: `omjn_${APP_SCOPE}_assets_v1`, store: "assets" };
         dismissSiteUpdatePrompt(prompt.dataset.dismissVersion || "");
       }
     });
-    (document.body || document.documentElement).appendChild(prompt);
+    // Operator uses a reserved, non-operational refresh dock. Viewer and
+    // Soundboard retain their existing refresh placement.
+    (document.getElementById("operatorRefreshDock") || document.body || document.documentElement).appendChild(prompt);
     siteUpdatePrompt = prompt;
     return prompt;
   }

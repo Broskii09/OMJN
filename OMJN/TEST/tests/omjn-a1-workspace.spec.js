@@ -164,3 +164,50 @@ test("A1 actionable Undo remains reachable in both themes across scroll modes",a
   }
   expect(errors).toEqual([]);
 });
+
+
+// E03: deliberately exercise the real due reminder and shared refresh
+// together with the short-lived deletion Undo, including history scrolling.
+test("A1 Last Call and refresh reserve space for native deletion Undo",async({page},testInfo)=>{
+  const errors=await setup(page);
+  const row=page.locator("#queue > .queueItem").filter({hasText:"A1 workspace performer"});
+  const before=await page.evaluate(()=>OMJN.loadState().queue.map(x=>x.id));
+  await page.setViewportSize({width:1536,height:322});
+  await page.evaluate(()=>{window.__OMJN_TEST_LAST_CALL_NOW_MS=Date.parse("2026-04-18T23:50:00-05:00");});
+  const lastCall=page.locator("#lastCallPrompt");
+  await expect(lastCall).toBeVisible();
+  await page.evaluate(()=>OMJN.promptOpenTabsToRefresh({sourceLabel:"Operator"}));
+  const refresh=page.locator("#operatorRefreshDock > .omjnRefreshPrompt");
+  await expect(refresh).toBeVisible();
+  await expect(page.locator("body")).toHaveAttribute("data-workspace-scroll","document");
+  page.once("dialog",dialog=>dialog.accept());
+  await row.locator(".qActionDelete").click();
+  const notice=page.locator("#queueUndoNotice");
+  await expect(notice).toBeVisible();
+  const history=page.locator("summary.queueDivider").filter({hasText:"Completed / No Show / Deleted"});
+  await history.click();
+  await expect(page.locator(".doneQueue .queueItem").filter({hasText:"A1 workspace performer"})).toContainText("DELETED");
+  const geometry=await page.evaluate(()=>{
+    const rect=el=>{const r=el.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right};};
+    const undo=document.getElementById("btnQueueUndoNotice"), r=undo.getBoundingClientRect();
+    return {notice:rect(document.getElementById("queueUndoNotice")),lastCall:rect(document.getElementById("lastCallPrompt")),refresh:rect(document.querySelector("#operatorRefreshDock > .omjnRefreshPrompt")),hit:undo.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)),height:innerHeight};
+  });
+  expect(geometry.hit).toBe(true);
+  expect(geometry.notice.top).toBeGreaterThanOrEqual(-1);
+  expect(geometry.notice.bottom).toBeLessThanOrEqual(geometry.height+1);
+  expect(geometry.refresh.bottom).toBeLessThanOrEqual(geometry.notice.top+1);
+  expect(geometry.notice.bottom).toBeLessThanOrEqual(geometry.lastCall.top+1);
+  await page.locator("#btnQueueUndoNotice").click();
+  await expect(notice).toBeHidden();
+  await expect(row).toBeVisible();
+  expect(await page.evaluate(()=>OMJN.loadState().queue.map(x=>x.id))).toEqual(before);
+  await expect(lastCall).toBeVisible();
+  await expect(refresh).toBeVisible();
+  await testInfo.attach("coexisting-feedback-geometry",{body:JSON.stringify(geometry,null,2),contentType:"application/json"});
+  await page.setViewportSize({width:390,height:844});
+  await page.locator("#btnLastCallSnooze").click();
+  await expect(lastCall).toBeHidden();
+  await refresh.locator('[data-action="dismiss"]').click();
+  await expect(refresh).toBeHidden();
+  expect(errors).toEqual([]);
+});

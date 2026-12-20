@@ -6113,7 +6113,7 @@ body.operatorPage[data-workspace-density="spacious"]{--row-min:58px;--row-pad:9p
   overflow:visible;gap:8px;padding:8px;
 }
 body.operatorPage[data-workspace-scroll="panels"]{height:100dvh;overflow:hidden;}
-body.operatorPage[data-workspace-scroll="panels"] .container.operatorWorkspace{height:100dvh;min-height:0;overflow:hidden;}
+body.operatorPage[data-workspace-scroll="panels"] .container.operatorWorkspace{height:calc(100dvh - var(--operator-refresh-space,0px));min-height:0;overflow:hidden;}
 body.operatorPage.modalOpen{overflow:hidden;}
 html:has(> body.operatorPage[data-workspace-scroll="document"]){scroll-padding-top:var(--operator-scroll-padding,0px);}
 .operatorPage .operatorWorkspaceHeader,.operatorPage .operatorTransport{flex:0 0 auto;min-width:0;overflow:visible;padding:8px 10px;}
@@ -6132,7 +6132,7 @@ body.operatorPage[data-workspace-sticky="true"] .operatorTransport{position:stic
 .operatorPage .container.operatorWorkspace > #queueUndoNotice{
   position:relative;top:auto;z-index:66;flex:0 0 auto;min-width:0;margin:0;padding:4px 8px;
 }
-body.operatorPage[data-workspace-scroll="document"] .container.operatorWorkspace > #queueUndoNotice{position:sticky;top:0;}
+body.operatorPage[data-workspace-scroll="document"] .container.operatorWorkspace > #queueUndoNotice{position:sticky;top:var(--operator-undo-top,0px);}
 .operatorPage #queueUndoNoticeText{min-width:0;overflow-wrap:anywhere;color:var(--text);}
 .operatorPage #btnQueueUndoNotice{flex:0 0 auto;}
 .operatorPage .operatorTransport .liveControlPanel{display:grid;gap:6px;margin:0;padding:0;background:none;border:0;box-shadow:none;}
@@ -6246,4 +6246,37 @@ body.operatorPage[data-workspace-scroll="panels"] .operatorWorkspaceBody .rightG
   .operatorPage #crowdPromptCard .crowdPromptGrid{grid-template-columns:minmax(0,1fr);}
   .operatorPage #crowdPromptCard .crowdPresetFacts{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;}
   .operatorPage #crowdPromptCard .crowdStatusStrip,.operatorPage #crowdPromptCard .crowdStatusMeta{min-width:0;white-space:normal;overflow-wrap:anywhere;}
+}
+
+
+/* A1-L / E03: reserve real space for Operator-only feedback. Do not let a
+   fixed Last Call or refresh card intercept the timed Undo or show controls.
+   The shared refresh guard and other page roles retain their original logic. */
+.operatorPage #operatorRefreshDock{padding:8px 8px 0;position:relative;z-index:67;min-width:0;}
+.operatorPage #operatorRefreshDock:not(:has(> .omjnRefreshPrompt:not([hidden]))){display:none;}
+body.operatorPage[data-workspace-refresh-sticky="true"] #operatorRefreshDock{position:sticky;top:0;}
+.operatorPage #operatorRefreshDock > .omjnRefreshPrompt,
+.operatorPage .operatorWorkspace > #lastCallPrompt{
+  position:relative;inset:auto;width:100%;max-width:100%;min-width:0;margin:0;
+  flex:0 0 auto;z-index:auto;transform:none;transition:none;border-radius:8px;
+}
+.operatorPage .operatorWorkspace > #lastCallPrompt{z-index:64;}
+body.operatorPage[data-workspace-last-call-sticky="true"] .operatorWorkspace > #lastCallPrompt{
+  position:sticky;top:var(--operator-last-call-top,0px);
+}
+.operatorPage :is(#operatorRefreshDock > .omjnRefreshPrompt,#lastCallPrompt) :is(.omjnRefreshPromptBody,.omjnLastCallPromptBody){
+  display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;padding:6px 10px;
+}
+.operatorPage :is(#operatorRefreshDock > .omjnRefreshPrompt,#lastCallPrompt) :is(.omjnRefreshPromptTitle,.omjnRefreshPromptText,.omjnLastCallPromptTitle,.omjnLastCallPromptText,.omjnLastCallPromptMeta,.omjnLastCallPromptEyebrow,[data-role="safety"]){
+  margin:0;min-width:0;overflow-wrap:anywhere;
+}
+.operatorPage :is(#operatorRefreshDock > .omjnRefreshPrompt,#lastCallPrompt) :is(.omjnRefreshPromptText,.omjnLastCallPromptText){flex:1 1 220px;}
+.operatorPage :is(#operatorRefreshDock > .omjnRefreshPrompt,#lastCallPrompt) :is(.omjnRefreshPromptActions,.omjnLastCallPromptActions){
+  margin:0;gap:4px;flex:1 1 280px;flex-wrap:wrap;min-width:0;
+}
+.operatorPage :is(#operatorRefreshDock > .omjnRefreshPrompt,#lastCallPrompt) .omjnRefreshPromptActions .btn{
+  min-width:0;min-height:32px;flex:1 1 auto;padding:4px 8px;white-space:normal;overflow-wrap:anywhere;
+}
+@media(pointer:coarse){
+  .operatorPage :is(#operatorRefreshDock > .omjnRefreshPrompt,#lastCallPrompt) .omjnRefreshPromptActions .btn{min-height:44px;}
 }

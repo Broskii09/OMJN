@@ -3,7 +3,7 @@
   // Pending/standby Operators retain the display but cannot interact with
   // its editing controls. The existing active layout is unchanged.
   const ownershipTargets = [...document.body.children].filter(el =>
-    el.tagName !== "SCRIPT" && !el.classList.contains("omjnRefreshPrompt")
+    el.tagName !== "SCRIPT" && el.id !== "operatorRefreshDock" && !el.classList.contains("omjnRefreshPrompt")
   ).map(el => ({el, originallyInert:el.inert}));
   const ownershipPanel = document.createElement("aside");
   ownershipPanel.id = "operatorOwnershipPanel";
@@ -431,7 +431,6 @@ setBgColor: document.getElementById("setBgColor"),
     syncSiteVersionBadge(detail);
     renderSiteUpdateDiagnostics(detail);
   });
-  window.addEventListener("resize", syncRefreshPromptOffset);
 
   let selectedId = null;
   // Inline per-row editor (Stage 2)
@@ -6390,23 +6389,8 @@ function renderKPIs(nowMs = Date.now()){
     if(!els.lastCallPrompt) return;
     els.lastCallPrompt.classList.remove("isVisible");
     els.lastCallPrompt.hidden = true;
-    syncRefreshPromptOffset();
   }
 
-  function syncRefreshPromptOffset(){
-    try{
-      const root = document.documentElement;
-      if(!root) return;
-      let offset = 0;
-      if(els.lastCallPrompt && !els.lastCallPrompt.hidden && els.lastCallPrompt.classList.contains("isVisible")){
-        const rect = els.lastCallPrompt.getBoundingClientRect();
-        const baseBottom = window.matchMedia("(max-width: 640px)").matches ? 12 : 18;
-        const desiredBottom = Math.max(baseBottom, Math.ceil(window.innerHeight - rect.top + 12));
-        offset = Math.max(0, desiredBottom - baseBottom);
-      }
-      root.style.setProperty("--omjn-refresh-offset", `${offset}px`);
-    }catch(_){}
-  }
 
   function renderLastCallSettings(nowMs = getLastCallNowMs()){
     const info = getLastCallReminderInfo(state, nowMs);
@@ -6475,7 +6459,6 @@ function renderKPIs(nowMs = Date.now()){
 
     els.lastCallPrompt.hidden = false;
     els.lastCallPrompt.classList.add("isVisible");
-    syncRefreshPromptOffset();
   }
 
   function showLastCallReminderNow(){
@@ -6905,7 +6888,6 @@ function render(options = {}){
     renderCrowdPromptPreview();
     renderTimerLine();
     renderHouseBandCategories();
-    syncRefreshPromptOffset();
     if(els.intermissionModal && !els.intermissionModal.hidden) refreshIntermissionModalActions();
   }
 
@@ -8572,14 +8554,29 @@ function start(){
     const gap = parseFloat(getComputedStyle(header.parentElement).rowGap) || 0;
     const noticeHeight = els.queueUndoNotice.hidden ? 0 : els.queueUndoNotice.offsetHeight;
     const noticeSpace = noticeHeight ? noticeHeight + gap : 0;
-    const panelMode = (bounds.canSplit || workspaceLayout.collapsed) && innerWidth >= 900 && innerHeight - header.offsetHeight - strip.offsetHeight - noticeSpace >= 270;
+    const lastCallHeight = els.lastCallPrompt.hidden ? 0 : els.lastCallPrompt.offsetHeight;
+    const lastCallSpace = lastCallHeight ? lastCallHeight + gap : 0;
+    const refreshSpace = workspaceById("operatorRefreshDock").offsetHeight;
+    const panelMode = (bounds.canSplit || workspaceLayout.collapsed) && innerWidth >= 900 &&
+      innerHeight - header.offsetHeight - strip.offsetHeight - noticeSpace - lastCallSpace - refreshSpace >= 270;
     body.dataset.workspaceScroll = panelMode ? "panels" : "document";
-    // Account for actionable feedback separately. When the transport cannot
-    // remain sticky without trapping the queue, the notice still can.
-    const sticky = !panelMode && innerHeight - strip.offsetHeight - noticeSpace >= 120;
+    // Reserve actual flow space, then prioritize the short-lived Undo and
+    // Last Call above routine refresh when the viewport cannot pin every rail.
+    // A rail that cannot fit remains in normal scroll flow, never over controls.
+    const stickyLastCall = !panelMode && lastCallHeight > 0 && innerHeight - noticeSpace - lastCallSpace >= 120;
+    const stickyRefresh = !panelMode && refreshSpace > 0 && (!lastCallHeight || stickyLastCall) &&
+      innerHeight - noticeSpace - (stickyLastCall ? lastCallSpace : 0) - refreshSpace >= 120;
+    const pinnedRefresh = stickyRefresh ? refreshSpace : 0;
+    const pinnedFeedback = pinnedRefresh + noticeSpace + (stickyLastCall ? lastCallSpace : 0);
+    const sticky = !panelMode && innerHeight - strip.offsetHeight - pinnedFeedback >= 120;
+    body.dataset.workspaceLastCallSticky = String(stickyLastCall);
+    body.dataset.workspaceRefreshSticky = String(stickyRefresh);
     body.dataset.workspaceSticky = String(sticky);
-    body.style.setProperty("--operator-undo-offset", noticeSpace + "px");
-    const scrollPadding = panelMode ? 0 : noticeSpace + (sticky ? strip.offsetHeight + gap : 0);
+    body.style.setProperty("--operator-refresh-space", refreshSpace + "px");
+    body.style.setProperty("--operator-undo-top", pinnedRefresh + "px");
+    body.style.setProperty("--operator-last-call-top", (pinnedRefresh + noticeSpace) + "px");
+    body.style.setProperty("--operator-undo-offset", pinnedFeedback + "px");
+    const scrollPadding = panelMode ? 0 : pinnedFeedback + (sticky ? strip.offsetHeight + gap : 0);
     document.documentElement.style.setProperty("--operator-scroll-padding", scrollPadding + "px");
   }
 
@@ -8654,7 +8651,7 @@ function start(){
     });
     window.addEventListener("resize",scheduleWorkspaceLayout);
     const observer = new ResizeObserver(scheduleWorkspaceLayout);
-    for(const id of ["operatorWorkspaceBody","operatorWorkspaceHeader","operatorTransport","queueUndoNotice"]) observer.observe(workspaceById(id));
+    for(const id of ["operatorWorkspaceBody","operatorWorkspaceHeader","operatorTransport","queueUndoNotice","lastCallPrompt","operatorRefreshDock"]) observer.observe(workspaceById(id));
     renderWorkspaceLayout();
   }
 
