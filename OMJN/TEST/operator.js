@@ -718,6 +718,11 @@ setBgColor: document.getElementById("setBgColor"),
         return false; // A later edit or ownership change invalidates this restore.
       }
       OMJN.prepareHistoryTimer(next,state);
+      const activeNow=isLiveishState(state),activeNext=isLiveishState(next);
+      const presentation=s=>JSON.stringify([s.phase,s.currentSlotId,s.timer,OMJN.computeCurrent(s),s.viewerPrefs,s.settings,s.showTitle]);
+      const disruptive=(activeNow||activeNext)&&presentation(next)!==presentation(state);
+      if(disruptive&&!confirmOwnerIntent((direction==="undo"?"Undo":"Redo")+" changes the active show, timer or on-air presentation. Apply this historical state?"))return false;
+      if(historyRestorePending!==restore||!OMJN.isOperatorSession(session)||OMJN.getCommittedRevision()!==revision||stack[stack.length-1]!==nextJson)return false;
       const previousJson = OMJN.captureHistorySnapshot(state);
       isApplyingHistory = true;
       return setState(next, { afterCommit:() => {
@@ -1627,6 +1632,14 @@ setBgColor: document.getElementById("setBgColor"),
     }
 
     if(!OMJN.hasOperatorOwnership() || !currentSlot) return false;
+    if(isLiveishState(state)&&state.currentSlotId===slotId){
+      const prior=JSON.stringify([OMJN.sanitizeText(currentSlot.displayName||""),String(currentSlot.slotTypeId||""),
+        currentSlot.minutesOverride??null,currentSlot.customTypeLabel||"",OMJN.sanitizeText(currentSlot.media?.donationUrl||""),
+        currentSlot.media?.mediaLayout||"NONE",currentSlot.intermissionMessage||"",currentSlot.featuredPerformersText||""]);
+      const next=JSON.stringify([name,slotTypeId,minutesOverride,slotTypeId==="custom"?customLabel:"",
+        url,layout,slotTypeId==="intermission"?intermissionMessage:"",isAllStarJamSlotTypeId(slotTypeId)?featuredPerformersText:""]);
+      if(prior!==next&&!confirmOwnerIntent('Apply identity, timing or presentation changes to the on-air item "'+intentName(currentSlot)+'"?'))return false;
+    }
     const saved = updateState(s => {
       const slot = s.queue.find(x => x.id === slotId);
       if(!slot) return;
@@ -2713,6 +2726,7 @@ function escapeHtml(s){
     const idx = Math.max(0, presets.findIndex(p => p.id === cfg.activePresetId));
     const next = (idx + (dir > 0 ? 1 : -1) + presets.length) % presets.length;
     const nextId = presets[next].id;
+    if(cfg.enabled&&isLiveishState(state)&&!confirmOwnerIntent('Switch the on-air crowd prompt to "'+String(presets[next].name||presets[next].title||"Next prompt")+'"?'))return;
     if(!updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.activePresetId = nextId; }, { recordHistory:false })) return;
     // If currently showing, restart timer on preset swap
     scheduleCrowdAutoHide();
@@ -2721,6 +2735,7 @@ function escapeHtml(s){
   }
 
   function setCrowdEnabled(on){
+    if(on&&!getCrowdCfg(state).enabled&&isLiveishState(state)&&!confirmOwnerIntent("Show the selected crowd prompt on air?"))return;
     if(!updateState(s => { ensureCrowdDefaults(s); s.viewerPrefs.crowdPrompts.enabled = !!on; }, { recordHistory:false })) return;
     scheduleCrowdAutoHide();
   }
@@ -3860,6 +3875,7 @@ function escapeHtml(s){
 
     function saveCrowdPreset(){
       const data = readCrowdEditor();
+      if(getCrowdCfg(state).enabled&&isLiveishState(state)&&!confirmOwnerIntent("Update the visible on-air crowd prompt?"))return;
       const saved = updateState(s => {
         ensureCrowdDefaults(s);
         const cfg = s.viewerPrefs.crowdPrompts;
@@ -3886,6 +3902,7 @@ function escapeHtml(s){
         footer: base.footer || "",
         autoHideSeconds: clamp(parseInt(String(base.autoHideSeconds ?? 0), 10) || 0, 0, 60)
       };
+      if(getCrowdCfg(state).enabled&&isLiveishState(state)&&!confirmOwnerIntent('Create and switch the on-air crowd prompt to "'+preset.name+'"?'))return;
       updateState(s => {
         ensureCrowdDefaults(s);
         const cfg = s.viewerPrefs.crowdPrompts;
@@ -4125,6 +4142,8 @@ function escapeHtml(s){
           assertOperatorOperation(operation);
           const imported = JSON.parse(text);
           if(!imported || typeof imported !== "object") throw new Error("Invalid file");
+          if(!confirmOwnerIntent("Import settings and replace included theme, slot defaults and Viewer settings?"))return;
+          assertOperatorOperation(operation);
           const saved = updateState(s => {
             if(imported.settings) s.settings = imported.settings;
             if(Array.isArray(imported.slotTypes) && imported.slotTypes.length) s.slotTypes = imported.slotTypes;
@@ -7908,6 +7927,17 @@ function updateAdPreview(){
         if(!context || adCtx !== context || els.adModal?.hidden) throw new Error("Ad editor changed; retry.");
       };
 
+      const editedSlot=adCtx?.mode==="edit"&&adCtx.slotId?state.queue.find(x=>x.id===adCtx.slotId):null;
+      const activeEdit=!!editedSlot&&isLiveishState(state)&&state.currentSlotId===editedSlot.id;
+      if(goLive||activeEdit){
+        const name=OMJN.sanitizeText(els.adLabel?.value||editedSlot?.displayName||"Advertisement");
+        const arm=goLive&&isLiveishState(state)&&!activeEdit;
+        const existingArm=state.queue.find(x=>x.id===state.operatorPrefs?.armedNextSlotId);
+        const summary=arm?'Arm "'+name+'" after the current item'+(existingArm?', replacing armed "'+intentName(existingArm)+'"':'')+'?':
+          activeEdit?'Apply changes to the on-air advertisement "'+intentName(editedSlot)+'"?':'Go Live now with "'+name+'"?';
+        if(!confirmOwnerIntent(summary))return;
+        assertCurrentModal();
+      }
       if(adCtx?.mode === "edit" && adCtx.slotId){
         // Update existing slot in-place
         const kind = getAdKind();
@@ -8010,6 +8040,11 @@ function updateAdPreview(){
 
     const message = String(opts.message || "").trim() || "WE'LL BE RIGHT BACK";
     const goLive = opts.goLive === true;
+    if(goLive){
+      const armed=state.queue.find(x=>x.id===state.operatorPrefs?.armedNextSlotId);
+      const summary=isLiveishState(state)?'Arm "'+title+'" to start after the current item'+(armed?', replacing armed "'+intentName(armed)+'"':'')+'?':'Go Live now with "'+title+'"?';
+      if(!confirmOwnerIntent(summary))return {saved:false,armedNext:false};
+    }
     const afterPaperSlotNumber = Math.round(Number(opts.afterPaperSlotNumber || 0)) || null;
     const insertContext = opts.insertContext && typeof opts.insertContext === "object"
       ? { ...opts.insertContext }
@@ -8088,16 +8123,12 @@ function updateAdPreview(){
 
   function goLiveFromQueue(slotId){
     const slot = state.queue.find(x => x && x.id === slotId);
-    if(!slot || isPaperPlaceholder(slot) || isDoneStatus(slot.status)) return;
-
-    const liveish = isLiveishState(state);
-    if(liveish && state.currentSlotId === slotId) return;
-    if(liveish){
-      const replace = confirm("A performer is already live. Replace them with this performer now?");
-      if(!replace) return;
-      const keepQueued = confirm("Keep the current live item queued and switch now? Choose Cancel if you want to end it manually first.");
-      if(!keepQueued) return;
-    }
+    if(!slot||isPaperPlaceholder(slot)||slot.status!=="QUEUED"||!goLiveRowIds.has(slotId))return;
+    const liveish=isLiveishState(state),current=OMJN.computeCurrent(state);
+    if(liveish&&state.currentSlotId===slotId)return;
+    const summary=liveish?'Replace "'+intentName(current)+'" with "'+intentName(slot)+'" now, keeping the current item queued?':
+      'Go Live now: "'+intentName(slot)+'"?';
+    if(!confirmOwnerIntent(summary))return;
 
     updateState(s => {
       const current = (s.currentSlotId && s.currentSlotId !== slotId)
@@ -8121,39 +8152,112 @@ function updateAdPreview(){
   }
 
   
-  function guardedStart(){
-    // determine who would start
-    const pick = (state.queue || []).find(x => x && x.status === "QUEUED" && !isPaperPlaceholder(x));
-
-    if(!pick) return;
-    if(state.operatorPrefs?.startGuard){
-      const name = pick ? ((String(pick.slotTypeId || "") === "houseband") ? houseBandQueueTitle(pick.displayName || "") : (pick.displayName || "—")) : "—";
-      const ok = confirm(`Start now: "${name}"?`);
-      if(!ok) return;
+  // A1-S: owner-authoritative manual transport. No confirmation is
+  // awaited in the command receiver, and automatic AD_ENDED stays separate.
+  function confirmOwnerIntent(summary){
+    const session=OMJN.getOperatorSession(),revision=OMJN.getCommittedRevision();
+    const identity=OMJN.getCommittedStateIdentity();
+    if(session===null||!confirm(summary))return false;
+    return OMJN.isOperatorSession(session)&&OMJN.getCommittedRevision()===revision&&
+      OMJN.getCommittedStateIdentity()===identity;
+  }
+  const MANUAL_TRANSPORT=new Set(["OPERATOR_START","OPERATOR_END_TO_SPLASH","OPERATOR_RESET_TIMER"]);
+  function intentName(slot){
+    return String(slot?.slotTypeId||"")==="houseband"?houseBandQueueTitle(slot?.displayName||""):String(slot?.displayName||"—");
+  }
+  function firstStartTarget(){
+    return (state.queue||[]).find(x=>x&&x.status==="QUEUED"&&!isPaperPlaceholder(x))||null;
+  }
+  function manualTransportIntent(cmd){
+    const current=OMJN.computeCurrent(state),liveish=isLiveishState(state);
+    let target=null,armed=null,required=false,summary="";
+    if(cmd==="OPERATOR_START"){
+      if(state.phase!=="SPLASH"||state.currentSlotId)return null;
+      target=firstStartTarget();if(!target)return null;
+      required=!!state.operatorPrefs?.startGuard;
+      summary='Start now: "'+intentName(target)+'"?';
+    }else if(cmd==="OPERATOR_END_TO_SPLASH"){
+      if(!liveish||!current)return null;
+      target=current;
+      const timer=OMJN.computeTimer(state);
+      armed=(state.queue||[]).find(x=>x&&x.id===state.operatorPrefs?.armedNextSlotId&&x.status==="QUEUED"&&!isPaperPlaceholder(x))||null;
+      const early=timer.remainingMs>0,manual=timer.untimed||timer.durationMs<=0;
+      required=!!state.operatorPrefs?.endGuard||early||manual||!!armed;
+      summary='End "'+intentName(current)+'"'+(early?' before its timer expires':'')+
+        (armed?' and immediately start armed "'+intentName(armed)+'"?':' and return to Splash?');
+    }else if(cmd==="OPERATOR_RESET_TIMER"){
+      if(!liveish||!current||OMJN.computeTimer(state).durationMs<=0||isUntimedTimerSlot(current))return null;
+      target=current;required=true;summary='Reset the active timer for "'+intentName(current)+'" to its scheduled duration? Elapsed time will be reset.';
+    }else return null;
+    // Bound to the canonical state and exact effect, not a sender's cached
+    // Next name or a transient display clock value.
+    const binding=JSON.stringify([OMJN.getOperatorSession(),state.stateLineage||null,OMJN.getCommittedRevision(),
+      OMJN.getCommittedStateIdentity(),state.phase,state.currentSlotId||null,cmd,target.id,armed?.id||null]);
+    return {cmd,targetId:target.id,required,summary,binding};
+  }
+  function executeManualTransport(intent){
+    const current=manualTransportIntent(intent.cmd);
+    if(!OMJN.hasOperatorOwnership()||!current||current.binding!==intent.binding)return false;
+    if(intent.cmd==="OPERATOR_START")return start(intent.targetId);
+    if(intent.cmd==="OPERATOR_RESET_TIMER")return resetTimer();
+    if(endToSplash()){surfaceDueLastCallOnEnd();return true;}
+    return false;
+  }
+  function guardedTransport(cmd){
+    const intent=manualTransportIntent(cmd);
+    if(!intent||!OMJN.hasOperatorOwnership())return false;
+    if(intent.required&&!confirmOwnerIntent(intent.summary))return false;
+    return executeManualTransport(intent);
+  }
+  function guardedStart(){return guardedTransport("OPERATOR_START");}
+  function guardedEnd(){return guardedTransport("OPERATOR_END_TO_SPLASH");}
+  function guardedResetTimer(){return guardedTransport("OPERATOR_RESET_TIMER");}
+  const remoteConfirmations=new Map();
+  const REMOTE_CONFIRM_TTL=15000; // existing command TTL; never auto-retry
+  const REMOTE_CONFIRM_LIMIT=32;
+  function handleRemoteManualTransport(msg){
+    const reject=reason=>({status:"rejected",reason});
+    const intent=manualTransportIntent(msg.cmd);
+    if(!intent)return reject("no applicable transport target");
+    const payload=msg.payload;
+    if(payload!=null&&(typeof payload!=="object"||Array.isArray(payload)||Object.keys(payload).length))return reject("unexpected transport payload");
+    const wall=Date.now(),mono=performance.now();
+    for(const [key,p] of remoteConfirmations){
+      if(wall>=p.expiresAt||mono>=p.expiresMono||p.session!==OMJN.getOperatorSession())remoteConfirmations.delete(key);
     }
-    start();
+    if(msg.confirmation!==undefined){
+      const p=remoteConfirmations.get(msg.confirmation);
+      // Consume before attempting any transaction. Rejected or failed saves
+      // require a new deliberate request, never replay the accepted token.
+      if(p)remoteConfirmations.delete(msg.confirmation);
+      if(!p||msg.protocol!==1||!msg.id||msg.id===p.requestId||msg.owner!==p.owner||
+         p.cmd!==msg.cmd||p.binding!==intent.binding||p.session!==OMJN.getOperatorSession()||
+         wall<p.issuedAt||mono<p.issuedMono||wall>=p.expiresAt||mono>=p.expiresMono){
+        return reject("confirmation expired or show/target changed; request again");
+      }
+      executeManualTransport(intent);return;
+    }
+    if(!intent.required){executeManualTransport(intent);return;}
+    if(msg.protocol!==1||!msg.id||!msg.owner)return reject("confirmation required; use the active Operator or refresh the requesting window");
+    if(remoteConfirmations.size>=REMOTE_CONFIRM_LIMIT)return reject("confirmation capacity reached; request again");
+    const challenge=OMJN.uid("confirm"),expiresAt=wall+REMOTE_CONFIRM_TTL;
+    remoteConfirmations.set(challenge,{requestId:msg.id,owner:msg.owner,cmd:msg.cmd,binding:intent.binding,
+      session:OMJN.getOperatorSession(),issuedAt:wall,issuedMono:mono,expiresAt,expiresMono:mono+REMOTE_CONFIRM_TTL});
+    return {status:"confirmation-required",challenge,summary:intent.summary,expiresAt};
   }
 
-  function guardedEnd(){
-    if(state.operatorPrefs?.endGuard && state.phase !== "SPLASH"){
-      const name = (state.queue.find(x=>x.id===state.currentSlotId)?.displayName) || "—";
-      const ok = confirm(`End performance and return to Splash? (Current: "${name}")`);
-      if(!ok) return;
-    }
-    if(endToSplash()) surfaceDueLastCallOnEnd();
-  }
-
-function start(){
-    const eligible = (x) => x && x.status === "QUEUED" && !isPaperPlaceholder(x);
-    const prePick = (state.queue || []).find(x => eligible(x));
-    if(!prePick) return;
-    const expectedStartAt = prePick ? (queueEtaMap.get(prePick.id) || null) : null;
-    updateState(s => {
+  function start(expectedId){
+    if(state.phase!=="SPLASH"||state.currentSlotId)return false;
+    const eligible=x=>x&&x.status==="QUEUED"&&!isPaperPlaceholder(x);
+    const prePick=firstStartTarget();
+    if(!prePick||prePick.id!==expectedId)return false;
+    const expectedStartAt=queueEtaMap.get(prePick.id)||null;
+    return updateState(s=>{
       pruneLeadingEmptyPaperSlots(s);
-      const pick = s.queue.find(x => eligible(x));
-      if(!pick) return;
-      if(expectedStartAt) pick.expectedStartAt = expectedStartAt;
-      activateSlotLive(s, pick, { pinToTop:true });
+      const pick=s.queue.find(x=>eligible(x));
+      if(!pick||pick.id!==expectedId)throw Error("Start target changed; request again.");
+      if(expectedStartAt)pick.expectedStartAt=expectedStartAt;
+      activateSlotLive(s,pick,{pinToTop:true});
     });
   }
 
@@ -8191,7 +8295,7 @@ function start(){
   }
 
   function resetTimer(){
-    updateState(s => {
+    return updateState(s => {
       const cur = s.queue.find(x=>x.id===s.currentSlotId);
       if(!cur) return;
       if(isUntimedTimerSlot(cur)) return;
@@ -8322,6 +8426,8 @@ function start(){
       assertOperatorOperation(operation);
       if(!blob) return;
       if(!state.queue.some(slot=>slot.id===targetId)) throw new Error("Image target no longer exists.");
+      if(isLiveishState(state)&&state.currentSlotId===targetId&&!confirmOwnerIntent("Replace the image for the on-air performer?"))return;
+      assertOperatorOperation(operation);
       const assetId = OMJN.uid("asset");
       await stageOperatorAsset(operation, assetId, blob);
       assertOperatorOperation(operation);
@@ -8342,6 +8448,8 @@ function start(){
   function clearImage(slotIdOverride){
     const targetId = slotIdOverride || selectedId;
     if(!targetId) return;
+    if(isLiveishState(state)&&state.currentSlotId===targetId&&OMJN.computeCurrent(state)?.media?.imageAssetId&&
+       !confirmOwnerIntent("Clear the image for the on-air performer?"))return;
     updateState((s, afterCommit) => {
       const slot = s.queue.find(x=>x.id===targetId);
       if(!slot?.media?.imageAssetId) return;
@@ -8381,6 +8489,8 @@ function start(){
     const parsed = OMJN.prepareImportedState(JSON.parse(text));
     OMJN.ensureHouseBandQueues(parsed);
     normalizeQueueSpecialSlots(parsed);
+    if(!confirmOwnerIntent('Replace the current show with "'+String(parsed.showTitle||"Imported show")+'" and reset undo/redo history? Local media is retained.'))return false;
+    assertOperatorOperation(operation);
     // Persist exactly once before replacing the active state or clearing history.
     // Failed validation or persistence leaves the active show and history intact.
     if(!OMJN.publish(parsed, {replaceInvalid:true})) throw new Error("Unable to save imported show. Existing show retained.");
@@ -9110,10 +9220,7 @@ els.showTitle.addEventListener("input", () => {
     els.btnUndo.addEventListener("click", undo);
     els.btnRedo.addEventListener("click", redo);
     if(els.btnQueueUndoNotice){
-      els.btnQueueUndoNotice.addEventListener("click", () => {
-        hideQueueUndoNotice();
-        undo();
-      });
+      els.btnQueueUndoNotice.addEventListener("click", () => { void undo(); });
     }
 
     if(els.btnPauseResume) els.btnPauseResume.addEventListener("click", togglePauseResume);
@@ -9125,11 +9232,11 @@ els.showTitle.addEventListener("input", () => {
     els.btnPlus5.addEventListener("click", () => addMinutes(5));
     els.btnMinus30.addEventListener("click", () => addSeconds(-30));
     els.btnPlus30.addEventListener("click", () => addSeconds(30));
-    els.btnResetTime.addEventListener("click", resetTimer);
+    els.btnResetTime.addEventListener("click", guardedResetTimer);
 
 
     // Timer-up modal bindings (operator reminder when time hits 0:00)
-    if(els.btnTimerUpEnd) els.btnTimerUpEnd.addEventListener("click", () => { closeTimerUpModal(); guardedEnd(); });
+    if(els.btnTimerUpEnd) els.btnTimerUpEnd.addEventListener("click", () => { if(guardedEnd())closeTimerUpModal(); });
     if(els.btnTimerUpPause) els.btnTimerUpPause.addEventListener("click", () => pause());
     if(els.btnTimerUpResume) els.btnTimerUpResume.addEventListener("click", () => resume());
     if(els.btnTimerUpSnooze) els.btnTimerUpSnooze.addEventListener("click", () => {
@@ -9147,7 +9254,7 @@ els.showTitle.addEventListener("input", () => {
     if(els.btnTimerUpPlus30) els.btnTimerUpPlus30.addEventListener("click", () => addSeconds(30));
     if(els.btnTimerUpPlus1) els.btnTimerUpPlus1.addEventListener("click", () => addMinutes(1));
     if(els.btnTimerUpPlus5) els.btnTimerUpPlus5.addEventListener("click", () => addMinutes(5));
-    if(els.btnTimerUpReset) els.btnTimerUpReset.addEventListener("click", () => resetTimer());
+    if(els.btnTimerUpReset) els.btnTimerUpReset.addEventListener("click", guardedResetTimer);
 
     // Crowd prompt preview updates while typing
     const cpInputs = [els.crowdPresetName, els.crowdTitle, els.crowdAutoHide, els.crowdLines, els.crowdFooter].filter(Boolean);
@@ -9317,7 +9424,7 @@ els.showTitle.addEventListener("input", () => {
     render();
   });
 
-  function runOperatorCommand(cmd, payload = {}){
+  function runOperatorCommand(cmd, payload = {}, message = {}){
     if(!OMJN.hasOperatorOwnership()) return;
     if(cmd === "AD_ENDED"){
       const slotId = payload?.slotId || null;
@@ -9332,15 +9439,7 @@ els.showTitle.addEventListener("input", () => {
       return;
     }
 
-    if(cmd === "OPERATOR_START"){
-      start();
-      return;
-    }
-    if(cmd === "OPERATOR_END_TO_SPLASH"){
-      if(state.phase === "SPLASH" && !state.currentSlotId) return;
-      endToSplash();
-      return;
-    }
+    if(MANUAL_TRANSPORT.has(cmd))return handleRemoteManualTransport(message);
     if(cmd === "OPERATOR_PAUSE"){
       if(!state.timer.running) return;
       pause();
@@ -9362,11 +9461,7 @@ els.showTitle.addEventListener("input", () => {
       if(cur && !isUntimedTimerSlot(cur) && Number.isFinite(deltaSec) && deltaSec !== 0) addSeconds(deltaSec);
       return;
     }
-    if(cmd === "OPERATOR_RESET_TIMER"){
-      const cur = state.queue.find(x=>x.id===state.currentSlotId);
-      if(!cur || isUntimedTimerSlot(cur)) return;
-      resetTimer();
-    }
+
   }
 
   // Commands from other tabs (Viewer/Soundboard -> Operator).
@@ -9374,7 +9469,7 @@ els.showTitle.addEventListener("input", () => {
     OMJN.subscribeCommand((msg) => {
       if(!msg || msg.type !== "CMD") return;
       const cmd = String(msg.cmd || "");
-      return runOperatorCommand(cmd, msg.payload || {});
+      return runOperatorCommand(cmd, msg.payload || {}, msg);
     });
   }
 
@@ -9412,7 +9507,7 @@ els.showTitle.addEventListener("input", () => {
     renderOwnership();
   }
   ownershipButton.addEventListener("click", () => { void acquireControl({waitForRelease:true}); });
-  window.addEventListener("pagehide", () => { clearCrowdAutoHide(); renderOwnership(); });
+  window.addEventListener("pagehide", () => { remoteConfirmations.clear(); clearCrowdAutoHide(); renderOwnership(); });
   window.addEventListener("pageshow", event => { if(event.persisted) void acquireControl(); });
   loadHistory();
   bind();

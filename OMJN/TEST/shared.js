@@ -2267,9 +2267,13 @@ async function loadBitmapFromFile(f){
     return count;
   }
   function receiveAck(ack){
-    if(ack?.type !== "ACK" || ack.protocol !== 1 || !["applied","rejected","unknown"].includes(ack.status)) return;
+    if(ack?.type !== "ACK" || ack.protocol !== 1 || !["applied","rejected","unknown","confirmation-required"].includes(ack.status)) return;
     const pending = pendingCommands.get(ack.id);
     if(!pending || ack.cmd !== pending.cmd || ack.owner !== pending.owner) return;
+    if(ack.status==="confirmation-required" &&
+       (typeof ack.challenge!=="string"||!ack.challenge||ack.challenge.length>200||
+        typeof ack.summary!=="string"||!ack.summary||ack.summary.length>2000||
+        !Number.isFinite(ack.expiresAt)))return;
     pending.finish(ack);
   }
   function deliverCommandMessage(d){
@@ -2307,19 +2311,23 @@ async function loadBitmapFromFile(f){
       if(modern) sendViaTransports(ACK_KEY,{type:"ACK",protocol:1,id,cmd:d.cmd,owner:ownerToken,status:"rejected",reason:"command capacity reached",revision:committedRevision,lineage:committedLineage});
       return;
     }
-    let status="rejected",reason="no applicable change";
+    let status="rejected",reason="no applicable change",confirmation=null;
     const before=committedRevision;
     const attemptsBefore=saveAttemptCount;
     try{
-      _onCommand(d);
+      const outcome=_onCommand(d);
       if(committedRevision>before){status="applied";reason="committed";}
       else if(saveAttemptCount!==attemptsBefore && persistence.save==="failed"){reason="state save failed";}
+      else if(outcome?.status==="confirmation-required"){
+        status="confirmation-required";reason="explicit approval required";
+        confirmation={challenge:outcome.challenge,summary:outcome.summary,expiresAt:outcome.expiresAt};
+      }else if(outcome?.status==="rejected"&&typeof outcome.reason==="string")reason=outcome.reason;
     }catch(error){
       if(committedRevision>before){status="applied";reason="committed; UI follow-up failed";}
       else {status="unknown";reason="command handler error";}
       console.error("Operator command failed:",error);
     }
-    const ack={type:"ACK",protocol:1,id,cmd:d.cmd,owner:ownerToken,status,reason,revision:committedRevision,lineage:committedLineage,receivedAt:now()};
+    const ack={type:"ACK",protocol:1,id,cmd:d.cmd,owner:ownerToken,status,reason,revision:committedRevision,lineage:committedLineage,receivedAt:now(),...(confirmation||{})};
     if(id) commandResults.set(id,ack);
     if(modern) sendViaTransports(ACK_KEY,ack);
   }
@@ -2358,7 +2366,7 @@ async function loadBitmapFromFile(f){
     return true;
   }
 
-  function sendCommand(cmd, payload){
+  function sendCommand(cmd, payload, approval=null){
     const msg={type:"CMD",cmd:String(cmd||""),payload:payload===undefined?null:payload,id:uid("cmd"),at:now()};
     if(!isOperatorCommand(msg.cmd)){
       sendViaTransports(COMMAND_KEY,msg);
@@ -2367,6 +2375,13 @@ async function loadBitmapFromFile(f){
     msg.protocol=1;
     try{msg.owner=localStorage.getItem(OWNER_TOKEN_KEY);}catch(_){msg.owner=null;}
     if(!msg.owner) return Promise.resolve({status:"unknown",id:msg.id,reason:"no active Operator address"});
+    if(approval!==null){
+      if(typeof approval?.challenge!=="string"||!approval.challenge||approval.challenge.length>200||
+         typeof approval.owner!=="string"||approval.owner!==msg.owner){
+        return Promise.resolve({status:"rejected",id:msg.id,reason:"Operator or confirmation changed; request again"});
+      }
+      msg.confirmation=approval.challenge;
+    }
     if(pendingCommands.size>=64) return Promise.resolve({status:"rejected",id:msg.id,reason:"too many pending commands"});
     return new Promise(resolve=>{
       let timer;

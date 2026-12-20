@@ -332,6 +332,7 @@ test.describe("OMJN Phase 3A state reliability", () => {
     expect(blocked.backup).toBeNull();
     expect(await page.evaluate(()=>OMJN.publish(OMJN.defaultState()))).toBe(false);
     expect((await persisted(page)).primary).toBe(corrupt);
+    page.once("dialog",d=>d.accept());
     await importSnapshot(page,good);
     await expect(page.locator("#statusBanner")).toContainText("Invalid saved state replaced");
     const after=await persisted(page);
@@ -465,6 +466,7 @@ test.describe("OMJN Phase 3A state reliability", () => {
         return original.call(this,k,v);
       };
     },keys.primary);
+    page.once("dialog",d=>d.accept());
     await importSnapshot(page,candidate);
     await expect(page.locator(".queueItem").filter({hasText:"Imported Show Name"})).toBeVisible();
     const after=await persisted(page);
@@ -489,9 +491,11 @@ test.describe("OMJN Phase 3A state reliability", () => {
       };
     },keys.primary);
     let error="";
-    page.once("dialog",async dialog=>{error=dialog.message();await dialog.accept();});
+    const onImportDialog=async dialog=>{if(dialog.type()==="alert")error=dialog.message();await dialog.accept();};
+    page.on("dialog",onImportDialog);
     await importSnapshot(page,candidate);
     await expect.poll(()=>error).toContain("Existing show retained");
+    page.off("dialog",onImportDialog);
     await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
     await expect(page.locator(".queueItem").filter({hasText:"Keep On Save Failure"})).toBeVisible();
     expect(await persisted(page)).toEqual(before);
@@ -785,6 +789,7 @@ test.describe("OMJN Phase 3B ownership lifecycle and consistency",()=>{
     await page.locator("#btnRedo").click();
     const redo=JSON.parse((await snapshot(page)).primary);
     expect(redo.stateRevision).toBe(second+2);
+    page.once("dialog",d=>d.accept());
     await loadImport(page,{...redo,stateRevision:1});
     await expect.poll(async()=>JSON.parse((await snapshot(page)).primary).stateRevision).toBe(second+3);
     await page.reload();
@@ -1518,6 +1523,7 @@ test.describe("OMJN Phase 3D history boundaries and asset diagnostics",()=>{
     const name="Imported Away", {row,id}=await withPerformer(page,name);
     await row.locator(".qActionCancel").click();
     const fresh=await page.evaluate(()=>OMJN.defaultState());
+    page.once("dialog",d=>d.accept());
     await importState(page,fresh);
     await expect.poll(()=>slot(page,name)).toBeNull();await expect(page.locator("#btnUndo")).toBeDisabled();
     expect(JSON.parse((await snapshot(page))[1])).toEqual({undo:[],redo:[]});expect(await hasBlob(page,id)).toBe(true);
@@ -1565,6 +1571,7 @@ test.describe("OMJN Phase 3D media reference closeout",()=>{
       await OMJN.putAsset("qa-graphic",new Blob(["fixture"],{type:"image/png"}));
       return s;
     });
+    page.once("dialog",d=>d.accept());
     await page.locator("#importFile").setInputFiles({name:"ad-state.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(fixture))});
     await expect.poll(()=>page.evaluate(()=>OMJN.mediaReferences(OMJN.loadState()).map(r=>r.id).sort())).toEqual(["qa-graphic","qa-video"]);
     await page.locator("#btnSettings").click();await page.locator('.settingsTabBtn[data-tab="advanced"]').click();
@@ -1610,6 +1617,7 @@ test.describe("OMJN Phase 3E portable show archive",()=>{
     await page.locator('.settingsTabBtn[data-tab="advanced"]').click();
   }
   async function legacy(page,state){
+    page.once("dialog",d=>d.accept());
     await page.locator("#importFile").setInputFiles({name:"fixture.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(state))});
     await expect.poll(()=>page.evaluate(()=>OMJN.loadState().showTitle)).toBe(state.showTitle);
   }

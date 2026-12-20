@@ -175,6 +175,7 @@ test.describe("OMJN Phase 3F clock fault boundaries",()=>{
     await page.waitForTimeout(700);await endCurrentToSplash(page);
     const before=await page.evaluate(()=>OMJN.loadState().stateRevision);
     await page.waitForTimeout(500);
+    page.once("dialog",d=>d.accept());
     await page.locator("#btnUndo").click();
     await expect.poll(()=>page.evaluate(()=>OMJN.loadState().phase)).toBe("PAUSED");
     const result=await page.evaluate(()=>{const s=OMJN.loadState();return {rev:s.stateRevision,running:s.timer.running,elapsed:s.timer.elapsedMs,slot:OMJN.computeCurrent(s)?.displayName,marker:"historyTimerCapturedAt" in s};});

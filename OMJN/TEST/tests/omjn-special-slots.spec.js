@@ -159,6 +159,7 @@ test.describe("OMJN TEST special slots", () => {
     await expect(page.locator("#btnAdLive")).toHaveText("Go Live");
 
     await page.locator("#adLabel").fill("Edited Live Ad");
+    page.once("dialog",d=>d.accept());
     await page.locator("#btnAdLive").click();
 
     await expect(page.locator("#adModal")).toBeHidden();
@@ -303,6 +304,7 @@ test.describe("OMJN Phase 3F Viewer media generation fencing",()=>{
       }
       return s;
     },video64||null);
+    page.once("dialog",d=>d.accept());
     await page.locator("#importFile").setInputFiles({name:"fixture.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(fixture))});
     await expect.poll(()=>page.evaluate(()=>OMJN.loadState().showTitle)).toBe(fixture.showTitle);
   }
