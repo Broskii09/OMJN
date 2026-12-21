@@ -266,8 +266,20 @@ test("A1-S keyboard Start/End, manual arm and timer-up reset/end honor authorita
   const live=await raw(page);
   page.once("dialog",d=>d.dismiss());await page.keyboard.press("n");
   expect(await raw(page)).toEqual(live);
-  await page.locator("#btnAddIntermission").click();
-  await expect(page.locator("#intermissionModal")).toBeVisible();
+  // Quick Add is intentionally hidden in the paper queue. Exercise the
+  // same native Special menu a host actually uses; never force a hidden click.
+  async function openArmIntermission(){
+    const blank=page.locator(".paperSlotEmpty").first();
+    await blank.getByRole("button",{name:"Insert special after this open slot",exact:true}).click();
+    const menu=blank.locator(".qSpecialMenu");
+    await expect(menu).toBeVisible();
+    const item=menu.getByRole("button",{name:"Intermission",exact:true});
+    await expect(item).toBeEnabled();
+    await item.click();
+    await expect(page.locator("#intermissionModal")).toBeVisible();
+    await expect(page.locator("#btnImLive")).toHaveText("Arm Next");
+  }
+  await openArmIntermission();
   await page.locator("#imName").fill("Guard break");
   let summary="";
   page.once("dialog",async d=>{summary=d.message();await d.dismiss();});
@@ -281,8 +293,9 @@ test("A1-S keyboard Start/End, manual arm and timer-up reset/end honor authorita
   await expect(notice).toContainText("Armed Intermission");
   // Two deliberate arms produce a bounded nonblocking stack; dismiss only
   // one notice without changing the actual armed item.
-  await page.locator("#btnAddIntermission").click();await page.locator("#imName").fill("Guard break two");
-  page.once("dialog",d=>d.accept());await page.locator("#btnImLive").click();
+  await openArmIntermission();await page.locator("#imName").fill("Guard break two");
+  page.once("dialog",async d=>{summary=d.message();await d.accept();});await page.locator("#btnImLive").click();
+  expect(summary).toContain('replacing armed "GUARD BREAK"');
   await expect(page.locator("#intermissionModal")).toBeHidden();
   await expect(notice).toHaveCount(2);
   const armed=await raw(page);
