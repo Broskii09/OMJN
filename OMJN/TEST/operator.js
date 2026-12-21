@@ -699,6 +699,7 @@ setBgColor: document.getElementById("setBgColor"),
 
   async function applyHistory(nextJson, direction){
     if(!OMJN.hasOperatorOwnership() || historyRestorePending) return false;
+    cancelPendingOutsideEditSave();
     const session = OMJN.getOperatorSession();
     const revision = OMJN.getCommittedRevision();
     const restore = {session,revision};
@@ -1635,9 +1636,11 @@ setBgColor: document.getElementById("setBgColor"),
     if(isLiveishState(state)&&state.currentSlotId===slotId){
       const prior=JSON.stringify([OMJN.sanitizeText(currentSlot.displayName||""),String(currentSlot.slotTypeId||""),
         currentSlot.minutesOverride??null,currentSlot.customTypeLabel||"",OMJN.sanitizeText(currentSlot.media?.donationUrl||""),
-        currentSlot.media?.mediaLayout||"NONE",currentSlot.intermissionMessage||"",currentSlot.featuredPerformersText||""]);
+        currentSlot.media?.mediaLayout||"NONE",currentSlot.intermissionMessage||"",currentSlot.featuredPerformersText||"",
+        isAllStarJamSlotTypeId(currentSlot.slotTypeId)?String(currentSlot.notes||""):""]);
       const next=JSON.stringify([name,slotTypeId,minutesOverride,slotTypeId==="custom"?customLabel:"",
-        url,layout,slotTypeId==="intermission"?intermissionMessage:"",isAllStarJamSlotTypeId(slotTypeId)?featuredPerformersText:""]);
+        url,layout,slotTypeId==="intermission"?intermissionMessage:"",isAllStarJamSlotTypeId(slotTypeId)?featuredPerformersText:"",
+        isAllStarJamSlotTypeId(slotTypeId)?notes:""]);
       if(prior!==next&&!confirmOwnerIntent('Apply identity, timing or presentation changes to the on-air item "'+intentName(currentSlot)+'"?'))return false;
     }
     const saved = updateState(s => {
@@ -9383,6 +9386,10 @@ els.showTitle.addEventListener("input", () => {
       // The nested House Band modal can already be hidden by its button's
       // handler when this click bubbles. Test ancestry, not visibility.
       if(target?.closest?.('#hbBuildModal,#operatorRoutineNotices,#workspaceSplitter,#btnWorkspaceCollapse,#btnWorkspaceDetails,.settingsPanel[data-panel="workspace"]'))return;
+      // These controls own their transaction (including cancellation). A
+      // second, implicit inline save must not race an async history restore
+      // or replace the state that the user chose to leave unchanged.
+      if(target?.closest?.('#btnUndo,#btnRedo,#btnQueueUndoNotice,#btnReset,#btnDeleteAllBlankSlots,#importFile,label[for="importFile"],#btnImLive,#btnAdLive'))return;
       const currentEditId = editingId;
       const editingRow = document.querySelector(`.queueItem.isEditing[data-id="${currentEditId}"]`);
       if(editingRow && target && editingRow.contains(target)) return;

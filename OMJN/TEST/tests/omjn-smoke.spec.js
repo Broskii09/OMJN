@@ -2330,6 +2330,44 @@ test.describe("OMJN Phase 3F audio cache faults and endurance",()=>{
     await expect.poll(()=>page.evaluate(()=>window.__audioProbe.disconnects)).toBe(32);
     await settingsWithActivationEvidence(page,testInfo);await inventory(page,"Active audio nodes: 0");
   });
+  test("A1-M workspace preset and theme changes never restart or stop active local audio",async({page,context},testInfo)=>{
+    test.setTimeout(60000); // new two-window native audio/appearance fixture only
+    await isolateLocalAudioMusicProviders(context);await watchAudioActivation(page);await watchAudio(page);
+    const operator=await context.newPage();
+    try{
+      await operator.addInitScript(()=>{window.__OMJN_TEST_LAST_CALL_NOW_MS=Date.parse("2026-04-18T18:00:00-05:00");});
+      await operator.route("https://**/*",r=>r.abort());await operator.goto("operator.html");
+      await expect(operator.locator("body")).toHaveAttribute("data-operator-ownership","active");
+      await addPerformerFromFirstOpenSlot(operator,"Workspace audio fixture");
+      const prior=await operator.evaluate(()=>["showState.v1","showState.lastGood.v1","operator.history.v1","operator.history.commit.v1"].map(k=>localStorage.getItem(OMJN.scopedKey(k))));
+      await operator.locator("#btnSettings").click();await operator.getByRole("tab",{name:"Workspace",exact:true}).click();
+      await operator.locator("#workspacePresetName").fill("Audio-safe workspace");await operator.locator("#btnWorkspaceSavePreset").click();
+      await expect(operator.locator("#workspaceLayoutStatus")).toContainText("Named workspace saved");
+      await operator.locator("#btnCloseSettings").click();
+      await page.route("**/soundboard_manifest.json",r=>r.fulfill({json:{categories:[{label:"QA",sounds:[{name:"QA tone",url:"./qa-workspace-long.wav",mimeType:"audio/wav",modifiedTime:"workspace-v1"}]}]}}));
+      await page.route("**/qa-workspace-long.wav",r=>r.fulfill({contentType:"audio/wav",body:tone(200,240000)}));
+      await page.goto("soundboard.html");await page.bringToFront();
+      await expect(page.locator("#sbPads")).toContainText("QA tone");
+      await settingsWithActivationEvidence(page,testInfo);await check(page,"Verified playable cache: 1/1");await page.locator("#sbSettingsClose").click();
+      await page.locator(".sbPad").filter({hasText:"QA tone"}).first().click();
+      await expect.poll(()=>page.evaluate(()=>window.__audioProbe.starts)).toBe(1);
+      await operator.bringToFront();await operator.locator("#btnSettings").click();
+      await operator.getByRole("tab",{name:"Workspace",exact:true}).click();
+      await operator.locator("#workspaceDensity").selectOption("compact");
+      await expect(operator.locator("body")).toHaveAttribute("data-workspace-density","compact");
+      await operator.locator("#btnWorkspaceLoadPreset").click();
+      await expect(operator.locator("#workspacePresetThemeStatus")).toContainText("shared theme saved separately");
+      await operator.getByRole("tab",{name:"Advanced",exact:true}).click();await operator.locator("#workspaceTheme").selectOption("light");
+      await operator.locator("#btnCloseSettings").click();
+      await expect(page.locator("body")).toHaveAttribute("data-workspace-theme","light");
+      expect(await page.evaluate(()=>({starts:window.__audioProbe.starts,ends:window.__audioProbe.ends}))).toEqual({starts:1,ends:0});
+      expect(await operator.evaluate(()=>["showState.v1","showState.lastGood.v1","operator.history.v1","operator.history.commit.v1"].map(k=>localStorage.getItem(OMJN.scopedKey(k))))).toEqual(prior);
+      await page.bringToFront();await page.locator("#sbStopAll").click();
+      await expect.poll(()=>page.evaluate(()=>window.__audioProbe.ends)).toBe(1);
+      await expect.poll(()=>page.evaluate(()=>window.__audioProbe.disconnects)).toBe(1);
+      expect(await page.evaluate(()=>window.__audioProbe.starts)).toBe(1);
+    }finally{await operator.close();}
+  });
   test("repeated real Web Audio playback releases source nodes and retains one decoded cache entry",async({page},testInfo)=>{
     test.setTimeout(120000);
     await isolateLocalAudioMusicProviders(page.context());

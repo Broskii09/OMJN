@@ -1,5 +1,5 @@
 const {test,expect}=require("./omjn-browser-fixtures");
-const {addPerformerFromFirstOpenSlot,startNextPerformer,watchPageErrors,openOperatorAdvancedSettings,addHouseBandMember,addHouseBandSetAfterFirstOpenSlot}=require("./omjn-test-helpers");
+const {addPerformerFromFirstOpenSlot,startNextPerformer,watchPageErrors,openOperatorAdvancedSettings,addHouseBandMember,addHouseBandSetAfterFirstOpenSlot,addAllStarJamAfterFirstOpenSlot,seedCurrentTimerState}=require("./omjn-test-helpers");
 async function setup(page){
   const errors=[];watchPageErrors(page,errors);
   await page.addInitScript(()=>{window.__OMJN_TEST_LAST_CALL_NOW_MS=Date.parse("2026-04-18T18:00:00-05:00");});
@@ -212,4 +212,144 @@ test("A1-S Settings crowd preset switch and sponsor enable enforce the on-air gu
   page.once("dialog",d=>d.accept());await sponsor.check();
   await expect(sponsor).toBeChecked();
   await page.locator("#btnCloseSettings").click();expect(errors).toEqual([]);
+});
+
+
+test("A1-S active All Star Jam subtitle and canceled history or New Show preserve the draft and exact saved state",async({page})=>{
+  const errors=await setup(page);
+  const jam=await addAllStarJamAfterFirstOpenSlot(page,"Guard Jam","Original subtitle");
+  page.once("dialog",d=>d.accept());
+  await jam.locator(".qActionGoLive").click();
+  await expect(page.locator("#statusBanner")).toContainText("Phase: LIVE");
+  await expect.poll(()=>page.evaluate(()=>OMJN.computeCurrent(OMJN.loadState())?.slotTypeId)).toBe("allstarjam");
+  await jam.locator(".qActionEdit").click();
+  const editor=jam.locator("[data-inline-edit-root]");
+  const notes=editor.locator("textarea:visible").first();
+  await notes.fill("Revised on-air subtitle");
+  const original=await raw(page);
+  // Wait for a real subsequent task to catch the legacy deferred outside-save.
+  const unchanged=async()=>{
+    await page.evaluate(()=>new Promise(resolve=>setTimeout(resolve,0)));
+    await expect(editor).toBeVisible();
+    await expect(notes).toHaveValue("Revised on-air subtitle");
+    expect(await raw(page)).toEqual(original);
+  };
+  let summary="";
+  page.once("dialog",async d=>{summary=d.message();await d.dismiss();});
+  await jam.locator(".qActionSave").click();
+  expect(summary).toContain("on-air item");
+  await unchanged();
+  page.once("dialog",async d=>{summary=d.message();await d.dismiss();});
+  await page.locator("#btnUndo").click();
+  expect(summary).toContain("Undo changes the active show");
+  await unchanged();
+  page.once("dialog",async d=>{summary=d.message();await d.dismiss();});
+  await page.locator("#btnReset").click();
+  expect(summary).toContain("Start a new show?");
+  await unchanged();
+  page.once("dialog",d=>d.accept());
+  await jam.locator(".qActionSave").click();
+  await expect.poll(()=>page.evaluate(()=>OMJN.computeCurrent(OMJN.loadState())?.notes)).toBe("Revised on-air subtitle");
+  await expect(editor).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("A1-S keyboard Start/End, manual arm and timer-up reset/end honor authoritative confirmation",async({page})=>{
+  const errors=await setup(page),initial=await raw(page);
+  await page.locator("#operatorTransportCurrent").click();
+  page.once("dialog",d=>d.dismiss());
+  await page.keyboard.press("Space");
+  expect(await raw(page)).toEqual(initial);
+  page.once("dialog",d=>d.accept());
+  await page.keyboard.press("Space");
+  await expect(page.locator("#statusBanner")).toContainText("Phase: LIVE");
+  const live=await raw(page);
+  page.once("dialog",d=>d.dismiss());await page.keyboard.press("n");
+  expect(await raw(page)).toEqual(live);
+  await page.locator("#btnAddIntermission").click();
+  await expect(page.locator("#intermissionModal")).toBeVisible();
+  await page.locator("#imName").fill("Guard break");
+  let summary="";
+  page.once("dialog",async d=>{summary=d.message();await d.dismiss();});
+  await page.locator("#btnImLive").click();
+  expect(summary).toContain("Arm");
+  await expect(page.locator("#intermissionModal")).toBeVisible();expect(await raw(page)).toEqual(live);
+  page.once("dialog",d=>d.accept());await page.locator("#btnImLive").click();
+  await expect(page.locator("#intermissionModal")).toBeHidden();
+  expect(await page.evaluate(()=>{const s=OMJN.loadState();return s.queue.find(x=>x.id===s.operatorPrefs.armedNextSlotId)?.displayName;})).toBe("GUARD BREAK");
+  const notice=page.locator("#operatorRoutineNotices .routineNotice");
+  await expect(notice).toContainText("Armed Intermission");
+  // Two deliberate arms produce a bounded nonblocking stack; dismiss only
+  // one notice without changing the actual armed item.
+  await page.locator("#btnAddIntermission").click();await page.locator("#imName").fill("Guard break two");
+  page.once("dialog",d=>d.accept());await page.locator("#btnImLive").click();
+  await expect(page.locator("#intermissionModal")).toBeHidden();
+  await expect(notice).toHaveCount(2);
+  const armed=await raw(page);
+  await notice.first().getByRole("button",{name:/Dismiss notice/}).click();
+  await expect(notice).toHaveCount(1);expect(await raw(page)).toEqual(armed);
+  await seedCurrentTimerState(page,{baseDurationMs:60000,elapsedMs:61000,running:false,phase:"PAUSED"});
+  await expect(page.locator("#timerUpModal")).toBeVisible();
+  const overtime=await raw(page);
+  page.once("dialog",async d=>{summary=d.message();await d.dismiss();});
+  await page.locator("#btnTimerUpReset").click();
+  expect(summary).toContain("Reset the active timer");expect(await raw(page)).toEqual(overtime);
+  page.once("dialog",async d=>{summary=d.message();await d.dismiss();});
+  await page.locator("#btnTimerUpEnd").click();
+  expect(summary).toContain("immediately start armed");expect(summary).toContain("GUARD BREAK TWO");
+  await expect(page.locator("#timerUpModal")).toBeVisible();expect(await raw(page)).toEqual(overtime);
+  page.once("dialog",d=>d.accept());await page.locator("#btnTimerUpEnd").click();
+  await expect.poll(()=>page.evaluate(()=>OMJN.computeCurrent(OMJN.loadState())?.displayName)).toBe("GUARD BREAK TWO");
+  await expect(page.locator("#statusBanner")).toContainText("Phase: LIVE");
+  expect(errors).toEqual([]);
+});
+
+test("A1-S guarded save failure consumes challenge; legacy and retired-owner commands cannot bypass it",async({page,context})=>{
+  const errors=await setup(page);await startNextPerformer(page);
+  const viewer=await context.newPage();
+  // Single ordered storage channel, so a later terminal response fences the
+  // earlier legacy envelope without pretending an old client receives ACKs.
+  await viewer.addInitScript(()=>{
+    Object.defineProperty(window,"BroadcastChannel",{configurable:true,value:undefined});
+    window.addEventListener("storage",event=>{
+      if(window.__qaDropChallengeAck&&event.key==="omjn.test.command.ack.v1")event.stopImmediatePropagation();
+    });
+  });
+  try{
+    await viewer.route("https://**/*",r=>r.abort());await viewer.goto("viewer.html");
+    const initial=await raw(page);
+    await viewer.evaluate(()=>{window.__qaDropChallengeAck=true;});
+    try{
+      expect((await send(viewer,"OPERATOR_RESET_TIMER")).status).toBe("unknown");
+      expect(await raw(page)).toEqual(initial);
+    }finally{await viewer.evaluate(()=>{window.__qaDropChallengeAck=false;});}
+    const reset=await send(viewer,"OPERATOR_RESET_TIMER");expect(reset.status).toBe("confirmation-required");
+    await page.evaluate(()=>{
+      const original=Storage.prototype.setItem;
+      window.__qaRestoreWrite=()=>{Storage.prototype.setItem=original;};
+      Storage.prototype.setItem=function(k,v){if(k===OMJN.scopedKey("showState.v1"))throw new DOMException("QA","QuotaExceededError");return original.call(this,k,v);};
+    });
+    try{
+      const failed=await send(viewer,"OPERATOR_RESET_TIMER",null,approval(reset));
+      expect(failed.status).toBe("rejected");expect(failed.reason).toBe("state save failed");
+      expect(await raw(page)).toEqual(initial);
+      await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    }finally{await page.evaluate(()=>window.__qaRestoreWrite());}
+    expect((await send(viewer,"OPERATOR_RESET_TIMER",null,approval(reset))).status).toBe("rejected");
+    await viewer.evaluate(()=>localStorage.setItem(OMJN.scopedKey("command.v1"),JSON.stringify({type:"CMD",id:"qa-old-client-reset",cmd:"OPERATOR_RESET_TIMER",payload:null,at:Date.now()})));
+    expect((await send(viewer,"OPERATOR_RESET_TIMER",{unexpected:true})).status).toBe("rejected");
+    expect(await raw(page)).toEqual(initial);
+    const old=await send(viewer,"OPERATOR_END_TO_SPLASH");expect(old.status).toBe("confirmation-required");
+    await page.evaluate(()=>window.dispatchEvent(new PageTransitionEvent("pagehide",{persisted:true})));
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","standby");
+    await page.locator("#btnAcquireOperator").click();
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    expect((await send(viewer,"OPERATOR_END_TO_SPLASH",null,approval(old))).status).toBe("rejected");
+    expect(await raw(page)).toEqual(initial);
+    const fresh=await send(viewer,"OPERATOR_RESET_TIMER");expect(fresh.status).toBe("confirmation-required");
+    expect(fresh.owner).not.toBe(old.owner);
+    expect((await send(viewer,"OPERATOR_RESET_TIMER",null,approval(fresh))).status).toBe("applied");
+    await expect(page.locator("#statusBanner")).not.toContainText("SAVE FAILED");
+  }finally{await viewer.close();}
+  expect(errors).toEqual([]);
 });
