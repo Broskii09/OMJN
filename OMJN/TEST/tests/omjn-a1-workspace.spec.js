@@ -34,6 +34,17 @@ async function evidence(page,testInfo,name){
   }
   return g;
 }
+async function phoneTransportTargets(page,testInfo,name){
+  const targets=await page.locator("#operatorTransport").evaluate(el=>Array.from(el.querySelectorAll(".liveActionRow button,.timerControlsRow button")).filter(b=>b.getClientRects().length).map(b=>{const r=b.getBoundingClientRect();return {id:b.id,label:b.textContent.trim(),left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};}));
+  await testInfo.attach(name+"-targets",{body:JSON.stringify(targets,null,2),contentType:"application/json"});
+  const width=await page.evaluate(()=>innerWidth);
+  for(const b of targets){expect(b.width,b.id+" width").toBeGreaterThanOrEqual(44);expect(b.height,b.id+" height").toBeGreaterThanOrEqual(44);expect(b.left,b.id+" left").toBeGreaterThanOrEqual(-1);expect(b.right,b.id+" right").toBeLessThanOrEqual(width+1);}
+  for(let i=0;i<targets.length;i++)for(let j=i+1;j<targets.length;j++){
+    const a=targets[i],b=targets[j];
+    expect(Math.min(a.right,b.right)-Math.max(a.left,b.left)>1&&Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>1,a.id+" overlaps "+b.id).toBe(false);
+  }
+}
+
 for(const theme of ["dark","light"]){
   test("A1 workspace populated "+theme+" standard, split and shallow geometry",async({page},testInfo)=>{
     const errors=await setup(page);const before=await projection(page);
@@ -121,7 +132,13 @@ test.describe("A1 E02-04 native emulated touch and Settings",()=>{
     expect(triggerBox).not.toBeNull();
     expect(triggerBox.width).toBeGreaterThanOrEqual(44);
     await row.locator(".qName").tap();
-    await evidence(page,testInfo,theme==="dark"?"touch-queue":"light-touch-queue");
+    const phoneName=theme==="dark"?"touch-queue":"light-touch-queue";
+    const phone=await evidence(page,testInfo,phoneName);
+    // Compare this exact populated fixture with its prior measured 370–375px
+    // transport and 234–271px row; long/mixed rows may expand naturally.
+    expect(phone.transport.height,"compact phone transport").toBeLessThan(350);
+    expect(phone.rows[0].height,"compact populated row").toBeLessThan(234);
+    await phoneTransportTargets(page,testInfo,phoneName);
     await page.locator("#btnSettings").tap();await expect(page.locator("#btnCloseSettings")).toBeFocused();
     for(const tab of ["Viewer","Timer","Visualizer","Crowd","Advanced","Workspace"]){
       await page.getByRole("tab",{name:tab,exact:true}).tap();
@@ -146,6 +163,12 @@ test.describe("A1 E02-04 native emulated touch and Settings",()=>{
     await expect(page.getByRole("tab",{name:"Advanced"})).toBeFocused();
     await page.keyboard.press("Tab");await expect(page.locator("#workspaceTheme")).toBeFocused();
     await page.keyboard.press("Escape");await expect(page.locator("#settingsModal")).toBeHidden();await expect(page.locator("#btnSettings")).toBeFocused();
+    for(const width of [320,430]){
+      await page.setViewportSize({width,height:844});
+      await expect(page.locator("body")).toHaveAttribute("data-workspace-mode","stack");
+      await evidence(page,testInfo,phoneName+"-"+width);
+      await phoneTransportTargets(page,testInfo,phoneName+"-"+width);
+    }
     expect(await projection(page)).toEqual(before);expect(errors).toEqual([]);
   });
   }
@@ -496,4 +519,46 @@ test("A1-M separately reported theme failure preserves the successful layout and
   expect((await projection(page)).slice(0,4)).toEqual(before.slice(0,4));
   expect(await page.evaluate(keys=>Object.fromEntries(keys.map(key=>[key,localStorage.getItem(OMJN.scopedKey(key))])),Object.keys(sentinels))).toEqual(sentinels);
   expect(errors).toEqual([]);
+});
+
+
+// Real mixed-population fixture: existing native add routes, both themes,
+// no application test hooks or forced clicks. Keep content-driven expansion.
+test("A1-V mixed show responsive geometry in both themes",async({page},testInfo)=>{
+  test.setTimeout(90000);
+  const {addIntermissionAfterFirstOpenSlot,addHouseBandMember,addHouseBandSetAfterFirstOpenSlot,addGraphicAdAfterFirstOpenSlot,addAllStarJamAfterFirstOpenSlot,enableSponsorAdSlots}=require("./omjn-test-helpers");
+  const errors=await setup(page);
+  await addPerformerFromFirstOpenSlot(page,"A longer performer name with stage notes","Acoustic guitar and vocal microphone");
+  await enableSponsorAdSlots(page);
+  await addHouseBandMember(page,"Mixed stage guitarist","guitar");
+  await addHouseBandSetAfterFirstOpenSlot(page,"Mixed stage guitarist");
+  await addIntermissionAfterFirstOpenSlot(page,"Stage change intermission","Thank you to our audience and bartenders");
+  await addGraphicAdAfterFirstOpenSlot(page,"Mixed sponsor graphic");
+  await addAllStarJamAfterFirstOpenSlot(page,"Mixed All Star finale","Untimed group performance");
+  const before=await projection(page);
+  for(const theme of ["dark","light"]){
+    await page.setViewportSize({width:1440,height:900});
+    await openOperatorAdvancedSettings(page);await page.locator("#workspaceTheme").selectOption(theme);await page.locator("#btnCloseSettings").click();
+    await expect(page.locator("body")).toHaveAttribute("data-workspace-theme",theme);
+    for(const size of [{width:1440,height:900},{width:960,height:1080},{width:1536,height:322},{width:390,height:844}]){
+      await page.setViewportSize(size);
+      await expect(page.locator("body")).toHaveAttribute("data-workspace-mode",size.width===390?"stack":"split");
+      const name="mixed-"+theme+"-"+size.width+"x"+size.height;
+      await evidence(page,testInfo,name);
+      const rows=await page.locator("#queue > .queueItem:not(.paperSlotEmpty)").evaluateAll(nodes=>nodes.map(el=>{
+        const r=el.getBoundingClientRect();
+        const controls=Array.from(el.querySelectorAll("button")).filter(b=>b.getClientRects().length).map(b=>{const q=b.getBoundingClientRect();return {label:b.getAttribute("aria-label")||b.title||b.textContent.trim(),left:q.left,right:q.right,top:q.top,bottom:q.bottom,width:q.width,height:q.height};});
+        return {type:el.dataset.slotType,text:el.querySelector(".qName")?.textContent,rect:{left:r.left,right:r.right,top:r.top,bottom:r.bottom,height:r.height,width:r.width},controls};
+      }));
+      await testInfo.attach(name+"-rows",{body:JSON.stringify(rows,null,2),contentType:"application/json"});
+      expect(rows.length).toBeGreaterThanOrEqual(6);
+      expect(rows.map(r=>r.type)).toEqual(expect.arrayContaining(["houseband","intermission","allstarjam"]));
+      expect(rows.some(r=>r.type?.startsWith("ad_"))).toBe(true);
+      for(const row of rows)for(const b of row.controls){
+        expect(b.left,b.label).toBeGreaterThanOrEqual(row.rect.left-1);expect(b.right,b.label).toBeLessThanOrEqual(row.rect.right+1);
+        expect(b.top,b.label).toBeGreaterThanOrEqual(row.rect.top-1);expect(b.bottom,b.label).toBeLessThanOrEqual(row.rect.bottom+1);
+      }
+    }
+  }
+  expect(await projection(page)).toEqual(before);expect(errors).toEqual([]);
 });

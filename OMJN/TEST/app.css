@@ -6377,3 +6377,47 @@ body.operatorPage[data-workspace-last-call-sticky="true"] .operatorWorkspace > #
   #settingsModal .settingsPanel [type="color"]{max-width:100%;}
   #settingsModal :is([data-panel="timer"],[data-panel="viewer"],[data-panel="visualizer"]) .row.wrap{grid-template-columns:minmax(0,1fr);}
 }
+
+
+/* A1-V closeout: compact phone transport, with the same native controls.
+   Let labels grow rather than clipping text; no desktop or editor changes. */
+@media (max-width:640px){
+  .operatorPage .operatorTransport .statusBanner .sbItem{gap:4px;padding:3px 5px;}
+  .operatorPage .operatorTransport .statusBanner .sbDot{flex:none;}
+  .operatorPage .operatorTransportMain{
+    display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:4px 6px;align-items:center;
+  }
+  .operatorPage .operatorTransport .timerReadoutBlock{width:100%;min-width:0;}
+  .operatorPage .operatorTransport .timerReadoutCopy{min-width:0;overflow-wrap:anywhere;}
+  .operatorPage .operatorTransport .liveActionRow{
+    grid-column:1 / -1;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;
+  }
+  .operatorPage .operatorTransport .timerControlsRow{
+    display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:4px;
+  }
+  .operatorPage .operatorTransport .timerControlsRow > *{grid-column:span 3;min-width:0;}
+  .operatorPage .operatorTransport .timerControlsRow > .timerAdjustBtn:not(.isUtility){grid-column:span 2;}
+  .operatorPage .operatorTransport :is(.liveActionRow,.timerControlsRow) .btn{
+    min-width:0;width:100%;min-height:44px;padding:4px;overflow-wrap:anywhere;
+  }
+  .operatorPage .operatorTransport :is(.liveActionRow,.timerControlsRow) .pauseResumeWrap{min-width:0;width:100%;padding:0;}
+  .operatorPage .operatorTransport :is(.liveActionRow,.timerControlsRow) .pauseResumeBtn{min-width:0;width:100%;}
+  .operatorPage .operatorTransport #btnWorkspaceCollapse{margin:0;}
+  /* A single trailing rail gives actual populated V2 content more room.
+     Editing, blank slots, completed history and legacy rows are untouched. */
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone):has(> .qDeleteColumn):has(> .qMoveColumn){
+    grid-template-columns:30px minmax(0,1fr) 44px;
+    grid-template-areas:"handle main delete" "handle main move";
+    grid-template-rows:44px minmax(90px,auto);gap:3px 5px;
+  }
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) > .qDeleteColumn .btn{min-height:44px !important;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) > .qMoveColumn .btn{min-height:44px !important;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qActions .btn{min-width:min(100%,44px);}
+}
+@media (max-width:359px){
+  .operatorPage .operatorTransport .liveActionRow{grid-template-columns:repeat(6,minmax(0,1fr));}
+  .operatorPage .operatorTransport .liveActionRow > *{grid-column:span 2;}
+  .operatorPage .operatorTransport .liveActionRow > :is(#btnUndo,#btnRedo){grid-column:span 3;}
+  .operatorPage .operatorTransport .timerControlsRow > *{grid-column:span 6;}
+  .operatorPage .operatorTransport .timerControlsRow > .timerAdjustBtn:not(.isUtility){grid-column:span 4;}
+}

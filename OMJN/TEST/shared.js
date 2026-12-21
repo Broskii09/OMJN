@@ -1796,32 +1796,70 @@ function houseBandActiveMembersByCategory(state){
   function clearWarningOutline(node){
     if(!node)return;
     const painter=warningPainters.get(node);
-    if(painter?.frame)cancelAnimationFrame(painter.frame);
+    if(painter){
+      if(painter.frame)cancelAnimationFrame(painter.frame);
+      document.removeEventListener("visibilitychange",painter.paint);
+      window.removeEventListener("pageshow",painter.paint);
+      window.removeEventListener("focus",painter.paint);
+      painter.motion.removeEventListener?.("change",painter.paint);
+    }
     warningPainters.delete(node);
-    if(node.hasAttribute("data-omjn-warning"))node.removeAttribute("data-omjn-warning");
+    node.removeAttribute("data-omjn-warning");
+    node.removeAttribute("data-omjn-warning-renderer");
     node.style.removeProperty("--omjn-warning-cycle");
     node.style.removeProperty("--omjn-warning-delay");
   }
   function updateWarningOutline(node,state){
     if(!node)return;
     let painter=warningPainters.get(node);
-    if(!painter){painter={state,frame:0};warningPainters.set(node,painter);}
-    painter.state=state;
-    function paint(){
-      if(warningPainters.get(node)!==painter)return;
-      const projection=getWarningPhase(painter.state);
-      if(!projection){clearWarningOutline(node);return;}
-      if(node.dataset.omjnWarning!==projection.kind)node.dataset.omjnWarning=projection.kind;
-      const cycle=projection.cycleMs+"ms",delay=(-projection.phaseMs)+"ms";
-      if(node.style.getPropertyValue("--omjn-warning-cycle")!==cycle)node.style.setProperty("--omjn-warning-cycle",cycle);
-      if(node.style.getPropertyValue("--omjn-warning-delay")!==delay)node.style.setProperty("--omjn-warning-delay",delay);
-      // Existing role render ticks resample after late join, resume or visibility changes.
-      // Only a visible running warning needs frame-by-frame outline updates.
-      const animate=projection.running&&!document.hidden&&!window.matchMedia("(prefers-reduced-motion: reduce)").matches&&node.isConnected;
-      if(!animate && painter.frame){cancelAnimationFrame(painter.frame);painter.frame=0;}
-      if(animate&&!painter.frame)painter.frame=requestAnimationFrame(()=>{painter.frame=0;paint();});
+    if(!painter){
+      if(!getWarningPhase(state)){clearWarningOutline(node);return;}
+      painter={state,frame:0,motion:window.matchMedia("(prefers-reduced-motion: reduce)"),paint:null};
+      painter.paint=()=>{
+        if(warningPainters.get(node)!==painter)return;
+        if(!node.isConnected){clearWarningOutline(node);return;}
+        let projection=getWarningPhase(painter.state);
+        if(!projection){clearWarningOutline(node);return;}
+        if(node.dataset.omjnWarning!==projection.kind)node.dataset.omjnWarning=projection.kind;
+        const cycle=projection.cycleMs+"ms";
+        if(node.style.getPropertyValue("--omjn-warning-cycle")!==cycle)node.style.setProperty("--omjn-warning-cycle",cycle);
+        function setDelay(value){if(node.style.getPropertyValue("--omjn-warning-delay")!==value)node.style.setProperty("--omjn-warning-delay",value);}
+        let renderer="reduced-motion";
+        if(!painter.motion.matches){
+          // Seek the existing paused CSS animations directly. A changing negative
+          // CSS delay may be resolved a frame (or more) late, especially in WebKit.
+          // Include the Viewer's existing nested timer pulse, not other effects.
+          let sought=false;
+          try{
+            setDelay("0ms");
+            const outlines=[...node.getAnimations()].filter(a=>["omjnWorkspaceOutline","omjnOutlinePulse"].includes(a.animationName));
+            const timer=node.id==="vMainCard"?node.querySelector(".vTimer"):null;
+            if(timer)outlines.push(...timer.getAnimations().filter(a=>a.animationName==="omjnOutlinePulse"));
+            if(outlines.length){
+              // Sample after style resolution, so seeking does not use an older
+              // phase simply because the engine needed to resolve new animations.
+              const fresh=getWarningPhase(painter.state);
+              if(fresh?.kind===projection.kind&&fresh.cycleMs===projection.cycleMs)projection=fresh;
+              for(const animation of outlines)animation.currentTime=projection.phaseMs;
+              sought=true;
+            }
+          }catch(_){/* Retain the previous canonical CSS-delay fallback. */}
+          renderer=sought?"seek":"css-delay";
+          if(!sought)setDelay((-projection.phaseMs)+"ms");
+        }else setDelay("0ms");
+        if(node.dataset.omjnWarningRenderer!==renderer)node.dataset.omjnWarningRenderer=renderer;
+        const animate=projection.running&&!document.hidden&&!painter.motion.matches;
+        if(!animate&&painter.frame){cancelAnimationFrame(painter.frame);painter.frame=0;}
+        if(animate&&!painter.frame)painter.frame=requestAnimationFrame(()=>{painter.frame=0;painter.paint();});
+      };
+      warningPainters.set(node,painter);
+      document.addEventListener("visibilitychange",painter.paint);
+      window.addEventListener("pageshow",painter.paint);
+      window.addEventListener("focus",painter.paint);
+      painter.motion.addEventListener?.("change",painter.paint);
     }
-    paint();
+    painter.state=state;
+    painter.paint();
   }
 
   // ---- IndexedDB helpers for assets (compressed images) ----
