@@ -6413,6 +6413,13 @@ body.operatorPage[data-workspace-last-call-sticky="true"] .operatorWorkspace > #
   .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) > .qDeleteColumn .btn{min-height:44px !important;}
   .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) > .qMoveColumn .btn{min-height:44px !important;}
   .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone) .qActions .btn{min-width:min(100%,44px);}
+  /* Keep the full forecast and ETA readable. Compact only the populated
+     V2 metadata stack, not its 44px touch controls or editable content.
+     The existing flex wrapping permits longer labels and 320px phones. */
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone):has(> .qDeleteColumn):has(> .qMoveColumn) .qMain{gap:2px;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone):has(> .qDeleteColumn):has(> .qMoveColumn) .qBar{padding-block:1px;gap:1px;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone):has(> .qDeleteColumn):has(> .qMoveColumn) .qBarRight .qForecastInline{flex:1 1 110px;min-width:0;max-width:100%;}
+  .operatorPage #queue .queueItem:not(.paperSlotEmpty):not(.isEditing):not(.isDone):has(> .qDeleteColumn):has(> .qMoveColumn) .qBarRight .qEta{flex:0 0 auto;}
 }
 @media (max-width:359px){
   .operatorPage .operatorTransport .liveActionRow{grid-template-columns:repeat(6,minmax(0,1fr));}
