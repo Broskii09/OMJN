@@ -20,11 +20,16 @@ async function evidence(page,testInfo,name){
   const g=await page.evaluate(ids=>{
     const rect=el=>{const r=el.getBoundingClientRect();return {x:r.x,y:r.y,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
     const strip=document.querySelector("#operatorTransport");
-    return {viewport:{width:innerWidth,height:innerHeight},mode:document.body.dataset.workspaceMode,scroll:document.body.dataset.workspaceScroll,sticky:document.body.dataset.workspaceSticky,theme:document.body.dataset.workspaceTheme,density:document.body.dataset.workspaceDensity,pageWidth:document.documentElement.scrollWidth,header:rect(document.querySelector("#operatorWorkspaceHeader")),transport:rect(strip),queue:rect(document.querySelector("#leftCard")),detail:rect(document.querySelector("#operatorLivePanel")),rows:[...document.querySelectorAll("#queue > .queueItem")].slice(0,3).map(rect),controls:ids.map(id=>({id,count:document.querySelectorAll("#"+id).length,inside:strip.contains(document.getElementById(id)),...rect(document.getElementById(id))}))};
+    return {viewport:{width:innerWidth,height:innerHeight},mode:document.body.dataset.workspaceMode,scroll:document.body.dataset.workspaceScroll,sticky:document.body.dataset.workspaceSticky,theme:document.body.dataset.workspaceTheme,density:document.body.dataset.workspaceDensity,pageWidth:document.documentElement.scrollWidth,header:rect(document.querySelector("#operatorWorkspaceHeader")),transport:rect(strip),timerCard:rect(strip.querySelector(".timerReadoutBlock")),identity:rect(strip.querySelector(".operatorTransportIdentity")),commands:rect(strip.querySelector(".operatorTransportCommands")),queue:rect(document.querySelector("#leftCard")),detail:rect(document.querySelector("#operatorLivePanel")),rows:[...document.querySelectorAll("#queue > .queueItem")].slice(0,3).map(rect),controls:ids.map(id=>({id,count:document.querySelectorAll("#"+id).length,inside:strip.contains(document.getElementById(id)),...rect(document.getElementById(id))}))};
   },transportIds);
   await testInfo.attach(name+"-geometry",{body:JSON.stringify(g,null,2),contentType:"application/json"});
   await testInfo.attach(name+"-viewport",{body:await page.screenshot({animations:"disabled"}),contentType:"image/png"});
   expect(g.pageWidth).toBeLessThanOrEqual(g.viewport.width+1);
+  if(g.viewport.width>=1040){
+    expect(Math.abs((g.timerCard.left+g.timerCard.right-g.transport.left-g.transport.right)/2),"timer card center").toBeLessThanOrEqual(1);
+    expect(g.identity.right).toBeLessThanOrEqual(g.timerCard.left);
+    expect(g.commands.left).toBeGreaterThanOrEqual(g.timerCard.right);
+  }
   for(const c of g.controls){
     expect(c.count,c.id).toBe(1);expect(c.inside,c.id).toBe(true);
     expect(c.width,c.id).toBeGreaterThan(0);expect(c.height,c.id).toBeGreaterThan(0);
@@ -54,7 +59,7 @@ for(const theme of ["dark","light"]){
       await page.locator("#btnCloseSettings").click();
     }
     await expect(page.locator("body")).toHaveAttribute("data-workspace-theme",theme);
-    for(const size of [{width:1440,height:900},{width:960,height:1080},{width:1536,height:322}]){
+    for(const size of [{width:1440,height:900},{width:1920,height:1080},{width:960,height:1080},{width:1536,height:322}]){
       await page.setViewportSize(size);
       await expect(page.locator("body")).toHaveAttribute("data-workspace-mode","split");
       await expect(page.locator("body")).toHaveAttribute("data-workspace-scroll",size.height===322?"document":"panels");
@@ -342,7 +347,13 @@ test("A1 density controls measure real rows without clipping or hover reflow",as
     await expect(page.locator("body")).toHaveAttribute("data-workspace-density",density);
     await page.locator("#btnCloseSettings").click();
     await row.locator(".qName").scrollIntoViewIfNeeded();
+    await page.mouse.move(0,0);
     const beforeHover=await row.boundingBox();
+    // Playwright visibility alone ignores opacity. Inspect the native action
+    // group before hover, with no selected row or special menu.
+    expect(await row.locator(".qActionGrid").evaluate(el=>({opacity:getComputedStyle(el).opacity,visibility:getComputedStyle(el).visibility}))).toEqual({opacity:"1",visibility:"visible"});
+    await expect(row.getByRole("button",{name:"Edit",exact:true})).toBeVisible();
+    await expect(row.getByRole("button",{name:"Insert Special",exact:true})).toBeVisible();
     await row.locator(".qName").hover();
     const data=await row.evaluate(el=>{
       const rect=n=>{const r=n.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};};
@@ -366,8 +377,8 @@ test("A1 density controls measure real rows without clipping or hover reflow",as
   }
   await testInfo.attach("actual-density-geometry",{body:JSON.stringify(measurements,null,2),contentType:"application/json"});
   for(const kind of ["row","blank"]){
-    expect(measurements.compact[kind].height).toBeLessThanOrEqual(measurements.normal[kind].height+1);
-    expect(measurements.normal[kind].height).toBeLessThanOrEqual(measurements.spacious[kind].height+1);
+    expect(measurements.normal[kind].height-measurements.compact[kind].height,kind+" compact-to-normal actual height").toBeGreaterThanOrEqual(4);
+    expect(measurements.spacious[kind].height-measurements.normal[kind].height,kind+" normal-to-spacious actual height").toBeGreaterThanOrEqual(4);
   }
   const after=await projection(page);
   expect(after.slice(0,4)).toEqual(before.slice(0,4));
