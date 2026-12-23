@@ -166,3 +166,7 @@ End every build response with:
 
 \- What’s left / recommended next step
 
+
+## Recovery checkpoint records (owner approved December 22, 2026)
+
+Follow [OMJN Recovery Checkpoint Operating Procedure v1.0](TEST/docs/checkpoints/OMJN_Recovery_Checkpoint_Procedure_v1.0.md) and begin continuity reconciliation at the [recovery checkpoint index](TEST/docs/checkpoints/README.md). At meaningful milestones, maintain dated immutable recovery records and one current index on the designated development branch, and retain private copies in the OMJN project files. This standing documentation-only authority preserves protected references, the certified application source/artifact, hosted TEST and production. Current owner instructions and narrower read-only limits take precedence; the checkpoint/index records status and does not confer implementation, CI, release or deployment authority. Keep public copies free of private identifiers and sensitive data.
