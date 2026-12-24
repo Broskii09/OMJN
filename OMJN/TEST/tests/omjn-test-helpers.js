@@ -106,13 +106,8 @@ async function enableSponsorAdSlots(page){
 async function openSoundboardSettings(page){
   const enableBtn = page.locator("#sbEnableBtn");
   if(await enableBtn.isVisible().catch(() => false)){
-    await enableBtn.click({ force: true });
-    await page.evaluate(() => {
-      const overlay = document.getElementById("sbEnable");
-      if(!overlay) return;
-      overlay.style.display = "none";
-      overlay.setAttribute("aria-hidden", "true");
-    });
+    await enableBtn.click();
+    await expect(page.locator("#sbEnable")).toBeHidden({timeout:15000});
   }
   await page.locator("#sbSettingsBtn").click();
   await expect(page.locator("#sbSettingsModal")).toBeVisible();

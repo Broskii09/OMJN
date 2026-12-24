@@ -1,4 +1,4 @@
-const { test, expect } = require("@playwright/test");
+const { test, expect } = require("./omjn-browser-fixtures");
 const {
   addPerformerFromFirstOpenSlot,
   clearOperatorTestNow,
@@ -54,6 +54,95 @@ async function expectUndoNoticeNearTop(page){
 }
 
 test.describe("OMJN TEST queue state", () => {
+  test("Add Performer All Star Jam inserts before selected numbered blank in one undoable queue transaction", async ({page,context}) => {
+    test.setTimeout(60000);
+    const errors=[];watchPageErrors(page,errors);
+    await page.goto("operator.html");
+    await expect(page.locator("body")).toHaveAttribute("data-operator-ownership","active");
+    for(let n=1;n<=5;n++) await addPerformerFromFirstOpenSlot(page,"Position "+n);
+    const rows=page.locator("#queue > .queueItem");
+    const snapshot=()=>page.evaluate(()=>OMJN.loadState().queue.map(s=>({
+      id:s.id,name:s.displayName,type:s.slotTypeId,number:s.paperSlotNumber??null,
+      after:s.afterPaperSlotNumber??null,minutes:s.minutesOverride??null,status:s.status
+    })));
+    const before=await snapshot();
+    const blank=page.locator('#queue > .paperSlotEmpty[data-paper-slot="6"]');
+    const id=await blank.getAttribute("data-id");
+    async function editJam(target,name,save=true){
+      await target.getByRole("button",{name:"Add Performer"}).click();
+      const editing=page.locator("#queue > .queueItem.isEditing");
+      await editing.locator(".qExpander input[type='text']").first().fill(name);
+      await editing.locator(".qExpander select").first().selectOption("allstarjam");
+      await editing.locator(save?".qActionSave":".qActionCancel").click();
+    }
+    await editJam(blank,"Canceled Jam",false);
+    expect(await snapshot()).toEqual(before);
+    await page.evaluate(()=>{
+      window.__jamPrimarySave=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(key,value){
+        if(key===OMJN.scopedKey("showState.v1")) throw new DOMException("QA jam placement","QuotaExceededError");
+        return window.__jamPrimarySave.call(this,key,value);
+      };
+    });
+    await editJam(blank,"Selected Position Jam");
+    await expect(page.locator("#statusBanner")).toContainText("SAVE FAILED");
+    await expect(page.locator("#queue > .queueItem.isEditing")).toHaveCount(1);
+    expect(await snapshot()).toEqual(before);
+    await page.evaluate(()=>{Storage.prototype.setItem=window.__jamPrimarySave;delete window.__jamPrimarySave;});
+    await page.locator("#queue > .queueItem.isEditing .qActionSave").click();
+    await expect(rows.nth(5)).toContainText("Selected Position Jam");
+    await expect(rows.nth(6)).toHaveAttribute("data-paper-slot","6");
+    await expect(rows.nth(6)).toHaveClass(/paperSlotEmpty/);
+    const after=await snapshot();
+    expect(after.length).toBe(before.length+1);
+    expect(after.slice(0,5)).toEqual(before.slice(0,5));
+    expect(after[5]).toMatchObject({id,name:"Selected Position Jam",type:"allstarjam",number:null,after:5,minutes:null,status:"QUEUED"});
+    expect(after[6]).toMatchObject({number:6,name:""});
+    expect(after.slice(7)).toEqual(before.slice(6));
+    expect(new Set(after.map(s=>s.id)).size).toBe(after.length);
+    const viewer=await openViewerPage(context,errors);
+    await expect(viewer.locator("#sNext")).toContainText("Position 1");
+    await page.locator("#btnUndo").click();
+    await expect.poll(snapshot).toEqual(before);
+    await page.locator("#btnRedo").click();
+    await expect.poll(snapshot).toEqual(after);
+    await editJam(blank,"Repeated Jam");
+    await expect(rows.nth(5)).toContainText("Selected Position Jam");
+    await expect(rows.nth(6)).toContainText("Repeated Jam");
+    await expect(rows.nth(7)).toHaveAttribute("data-paper-slot","6");
+    const filled=await addPerformerFromFirstOpenSlot(page,"Normal Six");
+    await expect(filled).toHaveAttribute("data-paper-slot","6");
+    await expect(rows.nth(7)).toContainText("Normal Six");
+    await expect(viewer.locator("#sNext")).toContainText("Position 1");
+    // Last available numbered blank uses the same visual-position contract.
+    const lastBlank=page.locator("#queue > .paperSlotEmpty").last();
+    const lastNumber=await lastBlank.getAttribute("data-paper-slot");
+    await editJam(lastBlank,"Last Position Jam");
+    await expect(rows.last()).toHaveAttribute("data-paper-slot",lastNumber);
+    await expect(rows.nth(-2)).toContainText("Last Position Jam");
+    expect(errors).toEqual([]);
+    await viewer.close();
+  });
+
+  test("All Star Jam Add Performer at the first open slot keeps an intentional front insertion",async({page,context})=>{
+    const errors=[];watchPageErrors(page,errors);
+    await page.goto("operator.html");
+    const blank=page.locator('#queue > .paperSlotEmpty[data-paper-slot="1"]');
+    await blank.getByRole("button",{name:"Add Performer"}).click();
+    const row=page.locator("#queue > .queueItem.isEditing");
+    await row.locator(".qExpander input[type='text']").first().fill("Opening Jam");
+    await row.locator(".qExpander select").first().selectOption("allstarjam");
+    await row.locator(".qActionSave").click();
+    const rows=page.locator("#queue > .queueItem");
+    await expect(rows.first()).toContainText("Opening Jam");
+    await expect(rows.nth(1)).toHaveAttribute("data-paper-slot","1");
+    expect(await page.evaluate(()=>OMJN.loadState().queue[0].afterPaperSlotNumber??null)).toBeNull();
+    const viewer=await openViewerPage(context,errors);
+    await expect(viewer.locator("#sNext")).toContainText("Opening Jam");
+    await viewer.close();
+    expect(errors).toEqual([]);
+  });
+
   test("moving a performer into a blank slot swaps with that blank instead of shifting the whole queue", async ({ page }) => {
     const pageErrors = [];
     watchPageErrors(page, pageErrors);

@@ -1,0 +1,38 @@
+# OMJN — A0 focused capture correction and recovery checkpoint
+December 18, 2026 (US Central). Capture-only scope; A1 not authorized or started.
+
+## Exact identities and preserved authority
+- Development: Broskii09/OMJN / omjn-phase3-state-reliability / OMJN/TEST/ / `6a6d60830f68df242c5fcadb0acb178aabeb9058`, tree `cd816862710345735e43632a970e577b4fa98cf7`.
+- Accepted hosted TEST and candidate: Broskii09/OpenMicAndJamNight / `test-site` and `candidate-phase4b1-6a6d608` / `c3c56e9a2efa67973799e2392daed25fa155e051`, tree `13f3fe31c85711342ccc0cd66404350590763c2a`, namespace `openmicandjamnight-test`; manifest `ca2de22b1e0941a87c23b102e109c9536e8a1aa6f99c00b186ab1e0f3e6d7edc`.
+- Hosting validator `e6f49515f9bf1600471c673042de7e80f3b5b3ff`; recovery Phase 3F `5e3e74ae497075eb6e2b15c8692530c275910ce7`, Phase 3E `5655a143df8267e88acc44b2ae23bc2f9cff8f73`, Phase 3B `09a1e21813ec46a5b3399ca328e7c30c86621a03`; original production main `b9d5d66e47f88a30617292b8aaa05b288fddcfed`. All other refs verified after each guarded capture-branch write.
+- Phase 4B.1 source runs 50421310007 / 50421316681 retained first-attempt success; existing staged/Pages/live certification and 10/10 owner acceptance remain valid for accepted Phase 4B.1. No new source certification or deployment authorized.
+- Binding v1.3 specification SHA-256 `77d832821ca037f4bc1dbb9ed8bc4fcf52361c07017b6867ffc245901c364735` matches both archive copies. Preserve 47 preferences, 13 decisions, six technical policies + TP-03a, 15 visual decisions, 78 original acceptance criteria, 44 UX items, both prototypes and feature preservation matrix. Approved A0 direction and command/migration contract: OMJN_A0_Design_Freeze_Proposal.md. Dynamic control mapping: OMJN_A0_Dynamic_Control_Map.md. No new design waiver.
+
+## Capture history and exact changes
+| Run | Capture commit | Job | Evidence | Outcome |
+|---|---|---|---|---|
+| 50435543979 | 2e4294db99d24640fc7accbd602c23d239be4699 | 155619154312 | 17287796976 | Failed at incorrect focus precondition; 13 actual pairs retained |
+| 50436949909 | 94b345094a5e69062d2166b56d4ce9ba43693a2f | 155623769869 | 17288348039 | Escape correction passed; later private helper import TypeError; 9 additional actual pairs retained |
+| 50437277582 | 2cb57b1eae78183b3446b11a90d5f8a18a69fad5 | 155624838509 | Pending in latest observation | Immutable inputs and install passed; capture in progress in latest observation |
+
+Capture-only branch `capture-phase4a5-6a6d608` advanced from 2e4294d to 94b3450, then 2cb57b1 (tree `dce820544164cd0775ae5e98059492360c28295e`). Sole changed path in each commit: `validation/capture-phase4a5/capture.spec.js`. Other 38 files byte-identical to attempt 1, including capture workflow and both existing hosting workflows. No force pushes. The first correction explicitly distinguishes outside-editor Escape from focused-field Escape; verifies unchanged state, editor closure, edited canonical name and increasing revision. It adds scroll reachability and reuses 13 prior captures. The second correction is confined to the unexported `openBlankSpecialMenu` helper: copied its exact UI operations from pinned source into the capture helper. Because this was an unequivocal capture-harness import defect, not a material application failure, it was corrected within existing capture-only authorization. It resumes missing observations, reuses 22 verified pairs and does not erase prior failed tests or artifacts. Keep maxFailures:1. No application code changes. No A1 implementation or final freeze approval.
+
+## Verified retained artifacts
+- `OMJN_A0_Actual_Runtime_Baseline_50435543979.zip`: 21,299,909 bytes; SHA-256 `a011be366874887baf9bcfa1bf1c877c626942f518274ff03f407283dc176b09`; ZIP CRC passed, 13 unique PNG/JSON pairs.
+- `OMJN_A0_Actual_Runtime_Baseline_50436949909.zip`: 26,174,593 bytes; SHA-256 `a0d2d5967fa21f9f4896f3bea2ae02c1b8268459374d1a828d0bf1f467277f83`; ZIP CRC passed, 9 additional unique PNG/JSON pairs. Both archives contain their original failure records. All 22 frame metadata entries match exact source and hosted scope. Artifact 17288348039 expires Jan 18 03:20:50 UTC. `OMJN_A0_Capture_Correction_Evidence.jpg` shows six actual native frames, not a redesign.
+
+## Measured findings and focused freeze addendum
+The legacy Escape-save precondition is confirmed: outside focus on `btnSettings`, editor draft stays open and raw canonical state/revision remains unchanged; focus on the actual INPUT inside inline root `qa-next`, Escape commits `QA Sarah Davis — long performer name for geometry — Escape-save QA`, increments revision from 2 to 3, closes editor. Retain these two separate assertions for AC-67 when relocating controls. A2's modal dirty-draft cancel behavior must be distinct. Blank fill/cancel, Undo/Redo, completed variants and House Band queue captures reached successfully before the private helper error. The completed/no-show/deleted rows all show Re-queue, Delete from completed history and up/down controls; this is observed inventory, not new certification of every action. Four observed House Band member rows are 60px tall; do not force all non-performer rows into the normal-row density.
+
+| Viewport | Original six controls intersect viewport | After individual scroll into view | Scroll Y range (CSS px) |
+|---|---:|---:|---:|
+| 1536 × 322 | 0/6 | 6/6 rendered, in viewport and unobstructed | 354–571 |
+| 960 × 1080 | 0/6 | 6/6 | 3784 |
+| 1024 × 768 | 0/6 | 6/6 | 2979 |
+
+Six sampled controls are Start, Pause/Resume, End, Undo, Redo, Viewer Timer. Individual reachability does not mean simultaneous visibility: the shallow frame has only Viewer Timer intersecting the viewport after final scroll. Disabled Redo in that state is intentional. Original 390 × 844 frame has Viewer Timer hidden. A1 target: preserve availability of essential transport without scrolling through the queue, separate queue scroll, reflow instead of clipping, keep right-side utilities reachable even when collapsed. Standard ordinary row target ~46px from binding design direction; 1440 × 900 baseline sampled 173, 261, 268, 184px. Keep 65/35 default; use actual redesigned content bounds before claiming numeric split minimums. Existing row measurements cannot prove redesigned minimum widths. No new quantitative warning tolerance is invented.
+
+## Open gate / continuation
+The approved A1 layout, safety classifications and workspace migration contract remain the proposed freeze direction. Remaining capture job must reach terminal status and its actual archive/logs must be inspected before recording complete evidence. Fresh Viewer/Soundboard states, warning timing, outstanding dynamic dialogs and accessibility/reload evidence have not yet been verified in the latest observation. Do not equate previous runtime certification with new capture completion. Do not change source, workflows, test-site, settings or deployment to force a green result. Stop on material failure; diagnose first. No further correction by this checkpoint. Final freeze and separate bounded A1 implementation approval still required.
+
+**Critical feature regression check** — Verified unchanged: all existing refs except authorized capture branch; source/host input identity, protected recovery and validation workflows, prior certification and owner acceptance; native legacy Escape behavior independently observed. Affected intentionally: one capture helper in two guarded commits and evidence records. Not verified: remaining capture groups, new interface geometry/minima, shared visual phase tolerance, A1 migrations/guards, physical hardware beyond existing owner acceptance. Capture helper import mistake disclosed; both failed runs retained. No app or release writes.
