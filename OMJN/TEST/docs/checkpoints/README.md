@@ -1,14 +1,14 @@
 # OMJN recovery checkpoint index
 
-**Current operational checkpoint:** [OMJN A1 hosted TEST publication — December 22, 2026](OMJN_A1_Hosted_TEST_Publication_Checkpoint_2026-12-22.md).
+**Current operational checkpoint:** [OMJN A1 focused corrections — December 23, 2026](OMJN_A1_Focused_Corrections_Checkpoint_2026-12-23.md). Local focused verification passed; exact correction commit requires automatic source CI reconciliation. The December 22 publication checkpoint remains the governing identity for current hosted TEST.
 
 **Permanent owner-approved procedure:** [Recovery checkpoint operating procedure v1.0](OMJN_Recovery_Checkpoint_Procedure_v1.0.md).
 
-## Current build identity (as of initial index installation, December 22, 2026)
+## Current build identity (December 23, 2026)
 
 - Last certified application source: `13fd1836dc05beaa0f2899d417190c29c47d44b7` (tree `553c8429217b6bde1c5fe756b756a4984ec5651c`), artifact `17512338122`; source runs `50974424355` and `50974433539` (187 browser + 12 release tests per job × 8).
 - Dedicated hosted TEST: `Broskii09/OpenMicAndJamNight` / `test-site` / `ef00504e281c2437afbf6570984ece9099920cc2`; hosted manifest `0d35673e2360c8b3d6d87ad8d6c818697c8457b8806797a07504ecb1dcd2e98a`; Pages `51233374392`, staged `51233064743` and live `51233870017` passed. Immediate rollback `ec6fa81d8fba27d92d04fffb0b2f44e9cef3ef38`. [Hosted TEST](https://broskii09.github.io/OpenMicAndJamNight/TEST/).
-- Owner measured, physical and manual acceptance still pending; no later-phase or production authorization. The development branch may be at a documentation-only successor of the certified source. Verify exact branch head live; do not relabel the published runtime candidate or rebuild solely to pick up docs.
+- Owner measured, physical and manual acceptance still pending; no later-phase or production authorization. Development has a focused application correction successor introduced with the December 23 correction checkpoint; verify its exact branch head and CI live. Do not relabel the published runtime candidate as the correction candidate.
 
 ## Archive (oldest to newest)
 
@@ -25,7 +25,9 @@ All dated files below preserve observed historical state; use the single designa
 | 2026-12-21 | [OMJN_A1_Prototype_Convergence_Checkpoint_2026-12-21.md](OMJN_A1_Prototype_Convergence_Checkpoint_2026-12-21.md) | Historical: Prototype convergence implementation checkpoint | Existing OMJN project file; byte-identical to original | `64c5b5472f916602c072eba116c15b47112ba0b234f5be00a037c37a2c340993` |
 | 2026-12-22 | [OMJN_A1_Prototype_Convergence_Certification_2026-12-22.md](OMJN_A1_Prototype_Convergence_Certification_2026-12-22.md) | Historical evidence: Exact source 13fd1836 CI and artifact verification | Existing OMJN project file; private Library identifier omitted (no substantive change) | `dc4d48df36292e9a58606f6c1aa5ec5226f26f00c1e91f1f5890370b3954a92c` |
 | 2026-12-22 | [OMJN_A1_Measured_Acceptance_and_Hosted_TEST_Preparation_2026-12-22.md](OMJN_A1_Measured_Acceptance_and_Hosted_TEST_Preparation_2026-12-22.md) | Historical proposal: Read-only measured evidence and hosted release proposal; superseded by publication authorization/result | Existing OMJN project file; private Library identifier omitted (no substantive change) | `9c87b3618455e5b353afe5a663afd0bf47541279515769ccee1043add4de9d76` |
-| 2026-12-22 | [OMJN_A1_Hosted_TEST_Publication_Checkpoint_2026-12-22.md](OMJN_A1_Hosted_TEST_Publication_Checkpoint_2026-12-22.md) | CURRENT: Exact hosted TEST publication and live technical verification; owner manual acceptance pending | Existing OMJN project file; byte-identical to original | `cab5b0a4aec628b6320124a1bcbfb8ee0cd66eca5bdbc62bc8f8394d0e837a63` |
+| 2026-12-22 | [OMJN_A1_Hosted_TEST_Publication_Checkpoint_2026-12-22.md](OMJN_A1_Hosted_TEST_Publication_Checkpoint_2026-12-22.md) | Current hosted release: exact publication and live technical verification; owner manual acceptance pending | Existing OMJN project file; byte-identical to original | `cab5b0a4aec628b6320124a1bcbfb8ee0cd66eca5bdbc62bc8f8394d0e837a63` |
+| 2026-12-23 | [OMJN_A1_Browser_Evaluation_Checkpoint_2026-12-23.md](OMJN_A1_Browser_Evaluation_Checkpoint_2026-12-23.md) | Historical browser evaluation: three confirmed correctable findings and density deferred; physical/subjective review pending | Private project checkpoint; byte-identical | `6dcda4cfc7b170f56643fe933159a8c1cec3d1e71d90d124c73e880cf92be6e5` |
+| 2026-12-23 | [OMJN_A1_Focused_Corrections_Checkpoint_2026-12-23.md](OMJN_A1_Focused_Corrections_Checkpoint_2026-12-23.md) | CURRENT: focused corrections locally verified; source CI and release authorization pending | Prepared under December 23 bounded approval; exact source blobs and local evidence recorded | `3af82610df5f3cf7f151eb0fd10faecba65c46f3ebbfafd8a36b7736b2118632` |
 
 ## Archival integrity and limits
 

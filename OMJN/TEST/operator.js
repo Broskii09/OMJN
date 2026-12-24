@@ -785,6 +785,22 @@ setBgColor: document.getElementById("setBgColor"),
     }, 10000);
   }
 
+  // Queue renders replace the menu's native controls. Restore only a focused
+  // control in the same menu, never focus that another action has acquired.
+  function restoreSpecialInsertFocus(ownerKey, focusKey){
+    if(!OMJN.hasOperatorOwnership() || document.body.classList.contains("modalOpen") ||
+       (els.timerUpModal && !els.timerUpModal.hidden) ||
+       (els.intermissionModal && !els.intermissionModal.hidden)) return;
+    if(document.activeElement !== document.body && document.activeElement !== document.documentElement) return;
+    const root = Array.from(els.queue?.querySelectorAll("[data-special-menu-root]") || [])
+      .find(node => node.dataset.specialMenuRoot === ownerKey);
+    const control = Array.from(root?.querySelectorAll("button[data-special-focus]") || [])
+      .find(node => node.dataset.specialFocus === focusKey);
+    if(control && !control.disabled && control.getClientRects().length && !control.closest("[inert]")){
+      control.focus({ preventScroll:true });
+    }
+  }
+
   function closeSpecialInsertMenu({ rerender = true } = {}){
     if(!specialInsertMenuState) return;
     specialInsertMenuState = null;
@@ -4428,16 +4444,34 @@ function escapeHtml(s){
     trigger.setAttribute("aria-label", opts.compact ? "Insert special after this open slot" : "Insert Special");
     trigger.setAttribute("aria-haspopup", "true");
     trigger.setAttribute("aria-expanded", isMenuOpen ? "true" : "false");
+    trigger.dataset.specialFocus = "trigger";
     trigger.addEventListener("click", (e) => {
       e.stopPropagation();
       if(specialInsertMenuState?.ownerKey === ownerKey){
+        const hadFocus = document.activeElement === trigger;
         closeSpecialInsertMenu();
+        if(hadFocus) restoreSpecialInsertFocus(ownerKey, "trigger");
         return;
       }
       specialInsertMenuState = { ownerKey, position: context.fixedPosition || "" };
       render();
     });
     wrap.appendChild(trigger);
+    wrap.addEventListener("keydown", e => {
+      if(!OMJN.hasOperatorOwnership() || document.body.classList.contains("modalOpen") ||
+         (els.timerUpModal && !els.timerUpModal.hidden) ||
+         (els.intermissionModal && !els.intermissionModal.hidden)) return;
+      if(!e.target.closest("button[data-special-focus]")) return;
+      if(e.key === "Escape" && specialInsertMenuState?.ownerKey === ownerKey){
+        e.preventDefault();
+        e.stopPropagation();
+        closeSpecialInsertMenu();
+        restoreSpecialInsertFocus(ownerKey, "trigger");
+      }else if(e.key === " " || e.key === "Spacebar"){
+        // Space activates a focused native Special button, not show transport.
+        e.stopPropagation();
+      }
+    });
 
     if(!isMenuOpen) return wrap;
 
@@ -4465,6 +4499,7 @@ function escapeHtml(s){
         if(isSelected) posBtn.classList.add("isActive");
         posBtn.textContent = position === "before" ? "Before" : "After";
         posBtn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+        posBtn.dataset.specialFocus = "position:" + position;
         posBtn.title = position === "before" ? "Insert the special slot before this row" : "Insert the special slot after this row";
         posBtn.addEventListener("click", () => {
           specialInsertMenuState = { ownerKey, position };
@@ -4500,6 +4535,7 @@ function escapeHtml(s){
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn tiny qSpecialMenuTypeBtn";
+      btn.dataset.specialFocus = "type:" + item.id;
       btn.textContent = item.label;
       btn.disabled = !canChoose;
       btn.addEventListener("click", () => {
@@ -5399,6 +5435,9 @@ function escapeHtml(s){
   function renderQueue(){
     if(!els.queue) return;
 
+    const focusedControl = document.activeElement;
+    const focusedMenuOwner = focusedControl?.closest("[data-special-menu-root]")?.dataset.specialMenuRoot;
+    const focusedMenuControl = focusedControl?.dataset.specialFocus;
     els.queue.innerHTML = "";
     try{
       const forecast = buildQueueForecast(Date.now());
@@ -5471,6 +5510,9 @@ function escapeHtml(s){
     refreshWorkspaceSelection();
     // Keep approximate showtimes current
     updateQueueEtaLabels();
+    if(focusedMenuControl && focusedMenuOwner && specialInsertMenuState?.ownerKey === focusedMenuOwner){
+      restoreSpecialInsertFocus(focusedMenuOwner, focusedMenuControl);
+    }
   }
 
   // ---- Queue ETA + Estimated End forecast ----

@@ -6118,7 +6118,7 @@ body.operatorPage.modalOpen{overflow:hidden;}
 html:has(> body.operatorPage[data-workspace-scroll="document"]){scroll-padding-top:var(--operator-scroll-padding,0px);}
 .operatorPage .operatorWorkspaceHeader,.operatorPage .operatorTransport{flex:0 0 auto;min-width:0;overflow:visible;padding:8px 10px;}
 .operatorPage .operatorWorkspaceHeader .operatorHeaderPrimary{flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap;}
-.operatorPage .operatorWorkspaceHeader .operatorHeaderTitle{font-family:var(--ws-display,var(--font));font-size:16px;margin:0;}
+.operatorPage .operatorWorkspaceHeader .operatorHeaderTitle{font-family:var(--ws-display,var(--font));font-size:16px;margin:0;min-width:0;max-width:100%;}
 .operatorPage .operatorWorkspaceHeader .showTitleField{flex:1 1 190px;max-width:380px;gap:2px;}
 .operatorPage .operatorWorkspaceHeader .showTitleField input{padding:6px 8px;}
 .operatorPage .operatorWorkspaceHeader .operatorUtilityToolbar{flex:1 1 auto;display:flex;gap:5px;justify-content:flex-end;flex-wrap:wrap;}
@@ -6520,7 +6520,10 @@ body.operatorPage[data-workspace-last-call-sticky="true"] .operatorWorkspace > #
 .operatorPage .operatorWorkspaceHeader .operatorVersionBadge{
   background:none;box-shadow:none;border-radius:4px;color:var(--muted);
   padding:2px 5px;font-weight:600;
+  /* Keep the full release stamp accessible without enlarging the mobile layout viewport. */
+  min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;
 }
+.operatorPage .operatorWorkspaceHeader .operatorVersionBadge:not([hidden]){display:inline-block;}
 .operatorPage .operatorWorkspaceHeader .operatorUtilityToolbar .btn{
   border-radius:5px;min-height:30px;
 }
@@ -6576,6 +6579,10 @@ body.operatorPage[data-workspace-theme="light"] .btn.danger{
 }
 body.operatorPage[data-workspace-theme="light"] :is(.btnAccent,.timerAdjustBtn.isUtility){
   background:var(--panel2);color:var(--text);border-color:var(--ws-border);
+}
+/* A solid foreground surface stays readable across every frame of the active glow. */
+body.operatorPage[data-workspace-theme="light"] .operatorTransport .pauseResumeWrap > .pauseResumeBtn.isPaused:not(:disabled){
+  background:#294f77;color:#fff;border-color:#294f77;
 }
 body.operatorPage[data-workspace-theme="light"] .timerAdjustBtn.isNegative{
   background:#f9e9e9;color:#8c2731;border-color:#a12c37;
